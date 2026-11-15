@@ -32,12 +32,12 @@ static void prefault(const ggml_tensor * t) {
 }
 
 static bool is_plain_host_buffer(const ggml_tensor * t) {
-    if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+    if (t == nullptr || t->data == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
         return false;
     }
     // repacked layouts can not be copied to the GPU as-is
     const char * name = ggml_backend_buffer_name(t->buffer);
-    return strcmp(name, "CPU") == 0 || strcmp(name, "CPU_Mapped") == 0;
+    return strcmp(name, "CPU") == 0 || strcmp(name, "CPU_Mapped") == 0 || strncmp(name, "CUDA_Host", 9) == 0;
 }
 
 std::unique_ptr<llama_expert_cache> llama_expert_cache::init(llama_model & model) {
@@ -315,13 +315,19 @@ int64_t llama_expert_cache::copy_experts(ggml_backend_t backend, const ggml_tens
     }
 
     int64_t n = 0;
-    for (; e + n <= last && l.slot[e + n] >= 0; ++n) {
+    while (e + n <= last && l.slot[e + n] >= 0) {
+        const int32_t s0 = l.slot[e + n];
+        int64_t run = 1;
+        while (e + n + run <= last && l.slot[e + n + run] == s0 + run) {
+            run++;
+        }
         ggml_reset(ctx_views);
-        ggml_tensor * src_view = ggml_view_3d(ctx_views, slots, slots->ne[0], slots->ne[1], 1, slots->nb[1], slots->nb[2], l.slot[e + n]*slots->nb[2]);
-        ggml_tensor * dst_view = ggml_view_3d(ctx_views, dst,   dst->ne[0],   dst->ne[1],   1, dst->nb[1],   dst->nb[2],   (e + n)*dst->nb[2]);
+        ggml_tensor * src_view = ggml_view_3d(ctx_views, slots, slots->ne[0], slots->ne[1], run, slots->nb[1], slots->nb[2], s0*slots->nb[2]);
+        ggml_tensor * dst_view = ggml_view_3d(ctx_views, dst,   dst->ne[0],   dst->ne[1],   run, dst->nb[1],   dst->nb[2],   (e + n)*dst->nb[2]);
         ggml_backend_view_init(src_view);
         ggml_backend_view_init(dst_view);
         ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+        n += run;
     }
     n_copy_dev += n*size;
 
@@ -339,19 +345,26 @@ int64_t llama_expert_cache::sched_copy_experts(ggml_backend_t backend, const ggm
 }
 
 void llama_expert_cache::upload_tables() {
-    bool dirty = false;
-    for (size_t li = 0; li < layers.size(); ++li) {
+    int first_dirty = -1;
+    int last_dirty  = -1;
+    for (int li = 0; li < (int) layers.size(); ++li) {
         auto & l = layers[li];
         if (l.dirty) {
-            int32_t * dst = tables_host.data() + li*2*n_expert;
+            int32_t * dst = tables_host.data() + (size_t) li*2*n_expert;
             std::copy(l.slot.begin(),   l.slot.end(),   dst);
             std::copy(l.cpu_id.begin(), l.cpu_id.end(), dst + n_expert);
             l.dirty = false;
-            dirty   = true;
+            if (first_dirty < 0) {
+                first_dirty = li;
+            }
+            last_dirty = li;
         }
     }
-    if (dirty) {
-        ggml_backend_tensor_set(tables, tables_host.data(), 0, ggml_nbytes(tables));
+    if (first_dirty >= 0) {
+        const size_t row_elems = 2 * (size_t) n_expert;
+        const size_t offset    = (size_t) first_dirty * row_elems * sizeof(int32_t);
+        const size_t size      = (size_t) (last_dirty - first_dirty + 1) * row_elems * sizeof(int32_t);
+        ggml_backend_tensor_set(tables, tables_host.data() + (size_t) first_dirty * row_elems, offset, size);
     }
 }
 
@@ -386,24 +399,30 @@ void llama_expert_cache::worker_loop() {
 }
 
 void llama_expert_cache::update(int n_tokens) {
+    if ((n_tokens <= 0 || n_tokens > LLAMA_EXPERT_CACHE_MAX_TOKENS) && n_loading == 0) {
+        return;
+    }
     const int64_t t0 = ggml_time_us();
     // finish the copies started by the previous update and make them visible
-    {
+    if (n_loading > 0) {
         std::unique_lock<std::mutex> lock(mtx);
         cv.wait(lock, [&] { return !busy && jobs.empty(); });
     }
     const int64_t t1 = ggml_time_us();
     t_wait += t1 - t0;
     n_update++;
-    for (auto & l : layers) {
-        for (int s = 0; s < n_slot; ++s) {
-            const int e = l.loading[s];
-            if (e >= 0) {
-                l.loading[s]   = -1;
-                l.load_slot[e] = -1;
-                publish(l, s, e);
+    if (n_loading > 0) {
+        for (auto & l : layers) {
+            for (int s = 0; s < n_slot; ++s) {
+                const int e = l.loading[s];
+                if (e >= 0) {
+                    l.loading[s]   = -1;
+                    l.load_slot[e] = -1;
+                    publish(l, s, e);
+                }
             }
         }
+        n_loading = 0;
     }
 
     std::vector<copy_job> new_jobs;
@@ -485,6 +504,7 @@ void llama_expert_cache::update(int n_tokens) {
             l.expert[victim]  = -1;
             l.loading[victim] = m.e;
             l.load_slot[m.e]  = victim;
+            n_loading++;
 
             new_jobs.push_back({ m.li, victim, m.e });
         }

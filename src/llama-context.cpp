@@ -1421,7 +1421,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    if (model.exp_cache) {
+    if (model.exp_cache && (ubatch.n_tokens <= LLAMA_EXPERT_CACHE_MAX_TOKENS || model.exp_cache->has_pending())) {
         // the cache slots can only change while no graph is running
         ggml_backend_sched_synchronize(sched.get());
         model.exp_cache->update(ubatch.n_tokens);

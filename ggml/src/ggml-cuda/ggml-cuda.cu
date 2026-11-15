@@ -5677,7 +5677,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 // host flags: let a stream wait for the CPU, so that GPU work which depends on a CPU computation
 // can be queued before the CPU has computed it
 static __global__ void k_wait_host_flag(const volatile int * flag, int value) {
-    while (*flag - value < 0) {
+    while ((int32_t)((uint32_t) *flag - (uint32_t) value) < 0) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
         __nanosleep(256);
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA

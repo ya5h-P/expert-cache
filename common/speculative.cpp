@@ -1417,11 +1417,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
-
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+
+        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
+        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -1580,6 +1580,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
+                continue;
+            }
+
+            if (is_mem_shared && batch_in.logits != nullptr) {
+                verify_h[seq_id].clear();
+                int32_t n_out = 0;
+                for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                    if (batch_in.logits[k] != 0) {
+                        const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, k);
+                        verify_h[seq_id].insert(verify_h[seq_id].end(), h, h + n_embd);
+                        ++n_out;
+                    }
+                }
+                verify_h_rows[seq_id] = n_out;
+                if (n_out > 0) {
+                    std::memcpy(pending_h[seq_id].data(),
+                            verify_h[seq_id].data() + (size_t) (n_out - 1) * n_embd, row_bytes);
+                }
                 continue;
             }
 

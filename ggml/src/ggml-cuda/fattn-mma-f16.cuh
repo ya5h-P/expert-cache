@@ -78,7 +78,7 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512,  8,  64, 4,  32, 256, 256, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 16,  64, 4,  32, 256, 256, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 32, 128, 2,  32, 128, 128, 128, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 64, 256, 1,  32, 128, 128, 128, 1, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 64, 256, 1,  32, 256, 256, 128, 1, false);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512,  8,  64, 4,  32, 288, 256, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 16,  64, 4,  32, 288, 256, 128, 1, false);
@@ -385,9 +385,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
     const int chunks_per_row = D2 / h2_per_chunk;
     if constexpr (KV_q8) {
         // q8_0 K/V: dequantize to f16 while loading instead of converting the whole cache before the kernel.
-        // Each thread does 16 bytes of the tile (a quarter of a q8_0 block), the same math as dequantize_block_q8_0_f16.
-        // stride_KV is in units of 4 bytes, the row size of q8_0 K/V with D % 64 == 0 is a multiple of that.
+        // Each thread does 16 bytes of the tile (a quarter of a q8_0 block), using bit-level int8->half2 conversion.
         static_assert(warp_size == 32, "bad warp_size");
+        const half2 neg_bias = make_half2(-1152.0f, -1152.0f);
 #pragma unroll
         for (int i0 = 0; i0 < nbatch_fa; i0 += nwarps) {
             const int i = i0 + threadIdx.y;
@@ -413,12 +413,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
                 alignas(16) half2 vals[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
                 if (valid) {
                     const block_q8_0 * b = row + k/4;
-                    const half2   d  = __half2half2(b->d);
-                    const char2 * qs = (const char2 *) (b->qs + 8*(k % 4));
+                    const half2 d = __half2half2(b->d);
+                    const uint16_t * qs16 = (const uint16_t *) (b->qs + 8*(k % 4));
 #pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        const char2 q = qs[l];
-                        vals[l] = __hmul2(make_half2(q.x, q.y), d);
+                    for (int l = 0; l < 2; ++l) {
+                        const uint32_t q4 = ((uint32_t) qs16[2*l]) | (((uint32_t) qs16[2*l + 1]) << 16);
+                        const uint32_t u = q4 ^ 0x80808080u;
+                        const uint32_t u0 = __byte_perm(u, 0x64646464u, 0x4140u);
+                        const uint32_t u1 = __byte_perm(u, 0x64646464u, 0x4342u);
+                        half2 h0, h1;
+                        memcpy(&h0, &u0, sizeof(h0));
+                        memcpy(&h1, &u1, sizeof(h1));
+                        vals[2*l + 0] = __hmul2(__hadd2(h0, neg_bias), d);
+                        vals[2*l + 1] = __hmul2(__hadd2(h1, neg_bias), d);
                     }
                 }
                 if constexpr (swz) {

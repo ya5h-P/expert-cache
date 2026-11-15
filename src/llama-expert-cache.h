@@ -31,6 +31,7 @@ struct llama_expert_cache {
 
     // call after the graph is computed and the backends are synchronized
     void update(int n_tokens);
+    bool has_pending() const { return n_loading > 0; }
 
     // [n_layer] cache of each layer, nullptr for layers that are not cached; build_moe_ffn looks the layer up here
     std::vector<const llm_moe_expert_cache *> layer_caches;
@@ -99,7 +100,8 @@ private:
     std::vector<int32_t> ids_host;
     std::vector<int32_t> tables_host;
 
-    size_t chunk = 256*1024;
+    size_t chunk = 2048*1024;
+    int    n_loading = 0;
 
     // copies run on a worker thread while the next tokens are computed
     std::thread             worker;

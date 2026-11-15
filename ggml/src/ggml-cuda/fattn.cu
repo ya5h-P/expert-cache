@@ -741,16 +741,18 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 struct ggml_cuda_fattn_shared_f16 {
     // compute buffer lent by a context that does not borrow (the target model)
-    void *       lent_ptr    = nullptr;
-    size_t       lent_size   = 0;
-    cudaStream_t lent_stream = nullptr;
+    void *       lent_ptr     = nullptr;
+    size_t       lent_size    = 0;
+    cudaStream_t lent_stream  = nullptr;
+    cudaEvent_t  lent_event   = nullptr;
 
     // fallback when nothing large enough was lent
-    void *       own_ptr     = nullptr;
-    size_t       own_size    = 0;
-    size_t       needed      = 0; // largest size seen while reserving graphs
+    void *       own_ptr      = nullptr;
+    size_t       own_size     = 0;
+    size_t       needed       = 0; // largest size seen while reserving graphs
 
-    cudaStream_t borrower    = nullptr; // stream of the last borrower
+    cudaStream_t borrower     = nullptr; // stream of the last borrower
+    cudaEvent_t  borrow_event = nullptr;
 };
 
 static std::mutex                 g_fattn_shared_mutex;
@@ -761,10 +763,13 @@ bool ggml_cuda_fattn_mma_kv_q8(const ggml_tensor * dst) {
     GGML_UNUSED(dst);
     return false;
 #else
-    static const bool enabled = [] {
+    static const int mode = [] {
         const char * env = getenv("GGML_CUDA_FA_Q8");
-        return env == nullptr || atoi(env) != 0;
+        return env == nullptr ? 1 : atoi(env);
     }();
+    if (mode == 0) {
+        return false;
+    }
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -772,12 +777,16 @@ bool ggml_cuda_fattn_mma_kv_q8(const ggml_tensor * dst) {
     float logit_softcap = 0.0f;
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
-    // only for small batches (decode, MTP verify, drafter): with large prompt batches every Q tile dequantizes
-    // the whole cache again, there one conversion to f16 is ~3% faster.
-    return enabled && Q->ne[0] == 512 && V->ne[0] == 512 && Q->ne[1] <= 32 &&
+    const bool k_aligned = ((uintptr_t) K->data & 3) == 0 &&
+        K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0;
+    const bool v_aligned = ((uintptr_t) V->data & 3) == 0 &&
+        V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0;
+
+    // mode == 1: small batches only (decode, MTP verify, drafter); mode == 2: also prefill batches to avoid f16 scratch.
+    return Q->ne[0] == 512 && V->ne[0] == 512 && (mode >= 2 || Q->ne[1] <= 32) &&
         K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
         logit_softcap == 0.0f && ggml_get_op_params_i32(dst, 4) == 0 &&
-        K->nb[1] % 4 == 0 && V->nb[1] % 4 == 0;
+        k_aligned && v_aligned;
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
 
@@ -803,7 +812,12 @@ void ggml_cuda_fattn_shared_f16_lend(int device, const ggml_tensor * dst, cudaSt
     ggml_cuda_fattn_shared_f16 & s = g_fattn_shared[device];
     // the lender is about to write its compute buffer: a borrower on another stream must be done with it
     if (s.borrower != nullptr && s.borrower != stream && s.lent_ptr != nullptr) {
-        CUDA_CHECK(cudaStreamSynchronize(s.borrower));
+        ggml_cuda_set_device(device);
+        if (s.borrow_event == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&s.borrow_event, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(s.borrow_event, s.borrower));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, s.borrow_event, 0));
         s.borrower = nullptr;
     }
     // the whole compute buffer is idle while the lender is not computing
@@ -816,9 +830,16 @@ void * ggml_cuda_fattn_shared_f16_get(int device, size_t size, cudaStream_t stre
     std::lock_guard<std::mutex> lock(g_fattn_shared_mutex);
     ggml_cuda_fattn_shared_f16 & s = g_fattn_shared[device];
     s.borrower = stream;
-    if (s.lent_ptr != nullptr && s.lent_size >= size && s.lent_stream != stream) {
-        // the lender's graph must be finished before its buffer is reused
-        CUDA_CHECK(cudaStreamSynchronize(s.lent_stream));
+    if (s.lent_ptr != nullptr && s.lent_size >= size) {
+        if (s.lent_stream != nullptr && s.lent_stream != stream) {
+            // the lender's graph must be finished before its buffer is reused
+            ggml_cuda_set_device(device);
+            if (s.lent_event == nullptr) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&s.lent_event, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(s.lent_event, s.lent_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, s.lent_event, 0));
+        }
         return s.lent_ptr;
     }
     if (size > s.own_size) {

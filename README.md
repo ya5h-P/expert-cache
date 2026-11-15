@@ -30,7 +30,8 @@ cmake --build build -j --target llama-server
 
 # download a model into models/ and run it, one of:
 scripts/expert-cache/download-models.sh gemma         # 14.3 GB + 0.25 GB MTP drafter
-scripts/expert-cache/serve-gemma4-26b.sh
+scripts/expert-cache/serve-gemma4-26b.sh              # 64k context (~7.48 GB VRAM)
+scripts/expert-cache/serve-gemma4-26b-96k.sh          # 96k context (>= 500 MiB free VRAM headroom)
 
 scripts/expert-cache/download-models.sh gpt-oss       # 11.6 GB
 scripts/expert-cache/serve-gpt-oss-20b.sh
@@ -76,12 +77,12 @@ The cache itself is controlled by environment variables read by `libllama`, so i
 | `LLAMA_EXPERT_CACHE=n` | n GPU slots per MoE layer whose experts are in host memory (unset or 0 = off) |
 | `LLAMA_EXPERT_CACHE_BUDGET=n` | max experts copied per token (default 2) |
 | `LLAMA_EXPERT_CACHE_PROFILE=file` | initial expert usage, lines of `layer expert count` (`scripts/expert-cache/expert-profile.txt`, for Gemma 4) |
-| `LLAMA_EXPERT_CACHE_CHUNK=kb` | size of the copy chunks (default 256) |
+| `LLAMA_EXPERT_CACHE_CHUNK=kb` | size of the copy chunks (default 2048) |
 | `LLAMA_EXPERT_CACHE_PREFAULT=1` | map the pages of the memory-mapped experts at startup |
 | `LLAMA_EXPERT_CACHE_PP=0` | prompt processing copies all experts from host memory, also the cached ones |
 | `LLAMA_DRAFT_UBATCH=n` | ubatch of the draft context (default: the same as `-ub`) |
 | `GGML_CUDA_FA_SHARED_F16=0` | the drafter keeps its own flash attention scratch instead of borrowing the target's compute buffer (see below) |
-| `GGML_CUDA_FA_Q8=0` | convert the 8-bit KV cache to f16 before every flash attention again, instead of reading it in the kernel (see below) |
+| `GGML_CUDA_FA_Q8=0\|1\|2` | `0`: convert the 8-bit KV cache to f16 before every flash attention; `1` (default): read `q8_0` K/V directly in the kernel for batches up to 32 tokens; `2`: read `q8_0` K/V directly in the kernel for all batch sizes including prompt processing (saves 142.75 MiB of target compute buffer at 96k context) |
 | `GGML_SCHED_HOIST_INPUTS=0` | copy graph inputs to the GPU where they are first used, not at the start of the graph (see below) |
 | `GGML_SCHED_NO_EARLY_COPY=1` | disable the CPU/GPU overlap described below |
 | `GGML_SCHED_PRELAUNCH=1` | experimental, queue GPU work behind a host flag (no measured gain) |
@@ -214,17 +215,41 @@ These were measured late in a long session (a warm laptop), so they read a few %
 
 The CUDA tensor core flash attention kernel only reads f16 K/V, so with `-ctk q8_0 -ctv q8_0` every attention op first converted the whole used cache to f16 and wrote it out, then read the copy back. For Gemma's 5 global layers (head size 512) that is the full context on every decode step, MTP verify and drafter step, and it grows with the context: 11% of the GPU time at 12k tokens.
 
-For head size 512 and batches of up to 32 tokens (decode, MTP verify, the drafter), the kernel now reads the q8_0 blocks itself and dequantizes them while loading a tile into shared memory, with the same math as the conversion kernel. It reads half the bytes and writes nothing extra, so the attention kernels themselves also got faster (133 to 95 ms per 256 tokens at 12k, besides the 131 ms of conversions that are gone). The output is bit-identical (same text and logprobs over 256 greedy tokens after a 12k prompt).
+For head size 512 and batches of up to 32 tokens (decode, MTP verify, the drafter), the kernel now reads the q8_0 blocks itself and dequantizes them while loading a tile into shared memory, using a branchless bit-level `int8 -> half2` conversion (`__byte_perm` + `__hadd2(-1152.0f)`). It reads half the bytes, writes nothing extra, and cuts local-memory stack spills in the `<8, 8>` MMA kernel (`nbatch_K2 = 256, nbatch_V2 = 256` on `sm_89`) from 56 B down to 24 B. At 96k context (`kv = 98,304`), single-token decode FA latency drops from `1061.19 us` to `920.10 us` (**-13.3%**, `7.3x` faster than `GGML_CUDA_FA_Q8=0` at `6704.36 us`) and 5-token MTP verify drops from `1614.46 us` to `1467.76 us` (**-9.1%**, `3.1x` faster than `GGML_CUDA_FA_Q8=0`).
 
 | Gemma 4, ~57k token prompt | 1st 256 tokens | 2nd 256 tokens | prompt tokens/s |
 |---|---|---|---|
 | f16 conversion (`GGML_CUDA_FA_Q8=0`) | 37-47 | 47-54 | ~720 |
 | q8_0 read in the kernel | 52-62 | 66-68 | ~725 |
 
-At 12k tokens the gain (~4% of the step) is below the run-to-run noise of a warm laptop. Not used for:
+With `GGML_CUDA_FA_Q8=2`, the kernel also reads `q8_0` K/V directly during large prompt batches (`ncols1 > 8`), eliminating the `K_f16` / `V_f16` temporary conversion buffers (`384 MiB` at 96k context) and shrinking the target's CUDA compute buffer from `694.32 MiB` to `551.57 MiB` (**-142.75 MiB**), freeing enough VRAM for 2 additional MoE cache slots per layer across all 30 layers.
 
-- prompt batches: every Q tile dequantizes the whole cache again, there one conversion is ~3% faster;
-- head size 256 (the sliding window layers, a fixed 2k cache): the kernel loads those through an asynchronous `cp.async` pipeline that synchronous q8_0 loads lose, and it measured slower than converting.
+Not used for head size 256 (the sliding window layers, a fixed 2k cache): the kernel loads those through an asynchronous `cp.async` pipeline that synchronous q8_0 loads lose, and it measured slower than converting.
+
+### v2 Pipeline, MTP & Kernel Optimizations (96k Context)
+
+Additional pipeline and kernel optimizations in `expert-cache` (`scripts/expert-cache/serve-gemma4-26b-96k.sh`):
+
+1. **Gemma 4 + MTP `t_h_nextn` output masking (`common/speculative.cpp`)**: When the MTP drafter shares the target's KV cache (`Gemma4Assistant`, `is_mem_shared = true`), `ctx_tgt` enables `embeddings_nextn_masked`. On intermediate `1024`-token prompt chunks (`n_outputs = 0`), Layer 29's entire MoE + shared FFN, `output_norm`, and the `11 MiB` (`1024 x 2816 x 4 B`) D2H PCIe transfer of `t_h_nextn` are skipped completely; on the final chunk (`n_outputs = 1`), only 1 row (`11 KiB`) is computed and copied.
+2. **MoE expert cache H2D/D2H & D2D coalescing (`src/llama-expert-cache.{h,cpp}`, `src/llama-context.cpp`)**:
+   - Raised default background promotion chunk size from `256 KiB` to `2 MiB`, cutting synchronous `cudaStreamSynchronize` calls in `ggml_backend_cuda_buffer_set_tensor` by 6x per promoted expert.
+   - Coalesced contiguous GPU-cached expert slots (`l.slot[e + k] == s0 + k`) into a single 3D view copy in `copy_experts()` during prompt processing.
+   - Restricted `upload_tables()` to only copy the dirty layer span `[first_dirty .. last_dirty]`.
+   - Skipped redundant `ggml_backend_sched_synchronize` and `ids` D2H copies on prompt batches (`n_tokens > 8`) when no background promotions are pending (`!exp_cache->has_loading()`).
+   - Added `CUDA_Host` pinned buffer support in `is_plain_host_buffer()`.
+3. **CUDA FlashAttention & `MUL_MAT_ID` fixes (`ggml/src/ggml-cuda/`)**:
+   - Doubled `nbatch_K2, nbatch_V2` to `256, 256` for `D=512, ncols=64` (`<8, 8>`) on `sm_89` and bounded `#pragma unroll 8` in `flash_attn_ext_vec`.
+   - Replaced host-blocking `cudaStreamSynchronize` in `ggml_cuda_fattn_shared_f16_lend`/`get` with non-blocking `cudaEventRecord` + `cudaStreamWaitEvent`.
+   - Fixed `mm_ids_helper` in `mmid.cu` so negative (`-1`) masked expert IDs are not counted in `nex_prev`, and fixed signed overflow UB in `k_wait_host_flag`.
+
+| Gemma 4 26B-A4B, 96k context (`EC_SLOTS=24, FA_Q8=2`) | Before v2 optimizations | After v2 optimizations | Change |
+|---|---|---|---|
+| **Long prompt PP (`1,636` tokens)** | `255.81 tokens/s` | **`346.46 tokens/s`** | **`+35.4%` (`+90.65 t/s`)** |
+| **Long prompt TG (`128` tokens)** | `43.84 tokens/s` | **`54.23 tokens/s`** | **`+23.7%` (`+10.39 t/s`)** |
+| **Medium prompt PP (`469` tokens)** | `408.10 tokens/s` | **`443.51 tokens/s`** | **`+8.7%` (`+35.41 t/s`)** |
+| **Medium prompt TG (`128` tokens)** | `71.55 tokens/s` | **`78.07 tokens/s`** | **`+9.1%` (`+6.52 t/s`)** |
+| **Short prompt PP / TG (`28` tokens)** | `67.25 / 72.20 tokens/s` | **`76.30 / 78.96 tokens/s`** | **`+13.5% PP / +9.4% TG`** |
+| **VRAM Used / Free (8 GB RTX 4060)** | `7294 / 564 MiB` (load) | **`7294 / 564 MiB` (`508 MiB` post)** | **`>= 500 MiB` free headroom** |
 
 ### `-ub` on gpt-oss and Qwen3-Coder
 
@@ -254,14 +279,14 @@ The remaining lever is the hit rate, i.e. more slots, i.e. more VRAM.
 
 | file | change |
 |---|---|
-| `src/llama-expert-cache.{h,cpp}` | the cache: slots, lookup tables, scores, background copies |
+| `src/llama-expert-cache.{h,cpp}` | the cache: slots, lookup tables (dirty-range upload), scores, 2 MiB chunked background copies, contiguous slot coalescing |
 | `src/llama-graph.{h,cpp}` | `build_moe_ffn` looks up the layer's cache; `build_moe_exps_split`: the split GPU/CPU expert computation; `build_moe_act`: the activation shared by both paths |
-| `src/llama-context.cpp` | passes the per-layer caches to the graph, updates the cache after each computed batch |
-| `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cuda/mmvq.cu` | `MUL_MAT_ID` skips `-1` ids |
+| `src/llama-context.cpp` | passes the per-layer caches to the graph, updates the cache after each computed batch (skips redundant sync/D2H on large PP batches) |
+| `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cuda/mmvq.cu`, `ggml/src/ggml-cuda/mmid.cu` | `MUL_MAT_ID` skips `-1` ids |
 | `ggml/src/ggml-backend.cpp`, `ggml/include/ggml-backend.h` | early copy (and the experimental prelaunch) in the scheduler; expert copy callback for large batches; graph inputs copied at the start of the graph |
-| `ggml/src/ggml-cuda/fattn.cu`, `fattn-common.cuh`, `ggml/src/ggml.c`, `ggml/include/ggml.h` | `ggml_flash_attn_ext_set_borrow_f16`: the drafter's flash attention uses the target's compute buffer for its f16 K/V copies |
-| `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `fattn.cu`, `tests/test-backend-ops.cpp` | `KV_q8`: the MMA flash attention kernel reads q8_0 K/V directly for head size 512 |
-| `common/speculative.cpp` | `LLAMA_DRAFT_UBATCH`: the draft context's own ubatch |
+| `ggml/src/ggml-cuda/fattn.cu`, `fattn-common.cuh`, `ggml/src/ggml.c`, `ggml/include/ggml.h` | `ggml_flash_attn_ext_set_borrow_f16`: the drafter's flash attention uses the target's compute buffer for its f16 K/V copies (non-blocking `cudaEvent_t` handoff) |
+| `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `fattn-vec.cuh`, `fattn.cu`, `tests/test-backend-ops.cpp` | `KV_q8`: the MMA flash attention kernel reads q8_0 K/V directly for head size 512 (`__byte_perm` + `__hadd2` dequant, `GGML_CUDA_FA_Q8=2` prefill mode, `nbatch_K2=256` on `<8, 8>`) |
+| `common/speculative.cpp` | `LLAMA_DRAFT_UBATCH` (the draft context's own ubatch) and masked `t_h_nextn` on shared-KV MTP target context |
 | `ggml/src/ggml-cuda/ggml-cuda.cu` | host flag wait kernel for the prelaunch |
 | `scripts/expert-cache/` | serve scripts for Gemma 4, gpt-oss and Qwen3-Coder, download script, Gemma startup profile |
 
