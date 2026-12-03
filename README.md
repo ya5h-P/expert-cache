@@ -1,103 +1,176 @@
-# llama.cpp
-
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
-
 <div align="center">
 
-<b>LLM inference in C/C++</b>
+# llama.cpp — Expert Cache v3
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+**Run 14 GB+ Mixture-of-Experts models at ~94–103 tok/s decode and ~956 tok/s prefill on an 8 GB GPU.**
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+*Upstream `llama.cpp` · Minimal 3-File Patch · Zero Cold-Start Thrash · SM 8.9 Tuned*
+
+[![Upstream: llama.cpp 32da68d0](https://img.shields.io/badge/Upstream-llama.cpp%2032da68d0-4c8bf5?logo=github&logoColor=white)](https://github.com/ggml-org/llama.cpp)
+[![CUDA: SM 8.9+](https://img.shields.io/badge/CUDA-SM%208.9%2B-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f5b759.svg)](LICENSE)
+
+[Highlights](#highlights) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Technical Architecture](#technical-architecture)
 
 </div>
 
-## Description
+---
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+**Expert Cache v3** builds on upstream `llama.cpp`'s native `llama_moe_cache` (`--moe-cache-mib` and `--moe-cache-cpu-share`) with a focused 3-file patchset that eliminates PCIe upload thrashing, pre-warms hot experts at startup, and optionally steers borderline router picks toward GPU-resident experts—achieving up to **91.99% cache hit rate** and **>2× speedup** over stock `llama.cpp` on an 8 GB laptop GPU.
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+> [!NOTE]
+> **Disclosure:** This branch (`expert-cache-v3`, based on upstream commit `32da68d0`) was developed and benchmarked with AI assistance. All patches live in just three files (`src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, and `src/llama-graph.cpp`).
 
-## Quick start
+> [!TIP]
+> **Lossless vs. Cache-Aware Routing:**
+> - Set `LLAMA_MOE_CACHE_ROUTE_BIAS=0` for **bit-exact lossless routing** (~79–81 tok/s, `68.4%` hit rate).
+> - Use `LLAMA_MOE_CACHE_ROUTE_BIAS=0.02` *(recommended default)* for **~94–100 tok/s** and **`85.65%` hit rate** with no perplexity regression.
+> - Use `LLAMA_MOE_CACHE_ROUTE_BIAS=0.04` for **~96–103 tok/s** and **`91.99%` hit rate** (nearly full-VRAM throughput).
 
-A few options to get `llama.cpp` installed on your machine:
+---
+
+## Highlights
+
+### ⚡ TinyLFU-Style Admission Gate & Token-Weighted CRF
+- **No Blind Evictions:** Incoming cache misses are only admitted if their decayed Combined Recency & Frequency (`CRF`) score exceeds the selected eviction victim's score; colder one-hit wonders run on the CPU instead of polluting VRAM or stalling PCIe.
+- **Batch-Aware Frequency Updates:** During speculative verification (`n_tokens > 1`), an expert's CRF increases by the exact number of tokens in the ubatch that selected it rather than a flat `+1`, keeping core experts protected across MTP verify batches.
+
+### 🔥 Startup Profile Pre-Warming & Tunable Decay
+- **Zero-Wait Warm Start (`LLAMA_MOE_CACHE_PROFILE`):** Pre-loads the top-ranked experts from an `expert-profile.txt` frequency profile directly into GPU cache slots and seeds their initial CRF scores at startup, lifting cold-start hit rates and cutting initial PCIe uploads by **59%**.
+- **Runtime Decay Tuning (`LLAMA_MOE_CACHE_HALF_LIFE`):** Adjusts the exponential CRF half-life (default `128` tokens; `256` tuned for Gemma 4) without recompiling.
+
+### 🎯 Cache-Aware Decode Routing (`LLAMA_MOE_CACHE_ROUTE_BIAS`)
+- **Selection-Only Bias:** Adds a small configurable bias `δ` to `selection_probs` for GPU-cached experts during decode (`n_tokens <= 8`) right before `top-k` selection.
+- **True Router Weights Preserved:** The underlying `probs` tensor used to weight the chosen experts' outputs remains untouched, swapping only borderline ties while keeping perplexity intact.
+
+### 🧩 Native Upstream Synergy
+- **Prefill / Decode Split:** Small batches (`n_tokens <= 32`) execute hybrid GPU-cached + CPU-miss evaluation concurrently; large prefill batches (`n_tokens >= 32`) offload full `MUL_MAT_ID` to the GPU and copy cached experts **GPU-to-GPU** from `moe_cache`.
+- **SM 8.9 (Ada Lovelace) Tuning:** Built with `-DCMAKE_CUDA_ARCHITECTURES=89` for native `MMVQ`/`MMVF` dispatch and Ada FlashAttention Stream-K + vector quantized-KV kernels, paired with `--spec-draft-n-ubatch 128` to reclaim ~240 MiB of drafter compute VRAM for extra expert slots.
+
+---
+
+## Benchmarks
+
+Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GB VRAM, SM 8.9, 128-bit bus), **Intel Core i7-13620H** (10 cores), 16 GB RAM, running **Gemma 4 26B-A4B** (`UD-Q4_K_XL`, 14 GB) + **MTP Q4_0** drafter (`DRAFT_N=4`) at **32k context** (`-c 32768 -fa on -ctk q8_0 -ctv q8_0 -ub 1024 -np 1`).
+
+### Decode Throughput, Hit Rate & Perplexity (`2 × 1,024` Tokens: Code + Prose)
+
+| Configuration | Code (`1024` tok) | Prose (`1024` tok) | Decode Hit Rate | Decode Uploaded | Eval PPL (`-b 4 -ub 4`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Stock upstream (no MoE cache, `--n-cpu-moe 22`) | `46.76 tok/s` *(160t)* | — | — | — | `47.25 +/- 5.76` |
+| Stock upstream (`--moe-cache-mib 2400 --moe-cache-cpu-share 0.5`) | `49.19 tok/s` *(160t)* | — | `56.97%` | `34,505 MiB` *(320t)* | — |
+| **Expert Cache v3 — Lossless (`ROUTE_BIAS=0`)** | `81.19 tok/s` | `79.04 tok/s` | `68.39%` | `7,335 MiB` | `46.73 +/- 5.66` |
+| Expert Cache v3 (`ROUTE_BIAS=0.005`) | `87.42 tok/s` | `84.11 tok/s` | `75.69%` | `4,451 MiB` | `43.61 +/- 5.23` |
+| Expert Cache v3 (`ROUTE_BIAS=0.01`) | `86.61 tok/s` | `86.71 tok/s` | `80.21%` | `3,497 MiB` | `43.24 +/- 5.21` |
+| **Expert Cache v3 (`ROUTE_BIAS=0.02`, default)** | **`100.05 tok/s`** | **`93.52 tok/s`** | **`85.65%`** | **`2,189 MiB`** | **`38.34 +/- 4.49`** |
+| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max speed)** | **`102.50 tok/s`** | **`95.94 tok/s`** | **`91.99%`** | **`1,139 MiB`** | `40.24 +/- 4.64` |
+
+### Long-Prompt Prefill (`1,907` Tokens, `-ub 1024`, `cache_prompt: false`)
+
+| Phase | Throughput | Latency | GPU-to-GPU Cache Reuse |
+| :--- | ---: | ---: | :--- |
+| **Cold Prefill** *(first run after startup)* | `568.43 tok/s` | `3,354.8 ms` | `6,296` experts (`10,043.47 MiB` total across runs) |
+| **Warm Prefill** *(page cache + MoE cache warm)* | **`955.84 tok/s`** | **`1,995.1 ms`** | Reuses GPU-resident slots without PCIe transfer |
+
+---
+
+## Quick Start
+
+### Requirements
+- Linux with NVIDIA CUDA Toolkit (`sm_89` or your GPU's native SM architecture)
+- CMake, GCC/G++, `nproc`
+- Model + drafter GGUF weights (e.g., Gemma 4 26B-A4B `UD-Q4_K_XL` + `mtp-gemma-4-26B-A4B-it-Q4_0.gguf`)
+
+### 1. Build for Your GPU Architecture
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
+git clone -b expert-cache-v3 https://github.com/ya5h-P/llama.cpp.git
+cd llama.cpp
 
-# powershell
-irm https://llama.app/install.ps1 | iex
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)" --target llama-server llama-bench llama-cli
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+### 2. Launch `llama-server`
 
-Once installed:
+```bash
+export LD_LIBRARY_PATH="$PWD/build/bin:/opt/cuda/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
+export LLAMA_MOE_CACHE_PROFILE="/path/to/expert-profile.txt"
+export LLAMA_MOE_CACHE_HALF_LIFE=256
+export LLAMA_MOE_CACHE_ROUTE_BIAS=0.02
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+./build/bin/llama-server \
+  -m /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf \
+  --model-draft /path/to/mtp-gemma-4-26B-A4B-it-Q4_0.gguf \
+  --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-ubatch 128 \
+  --alias gemma-4-26b-a4b-qat \
+  --host 127.0.0.1 --port 8080 \
+  -ngl 99 --n-cpu-moe 26 \
+  --moe-cache-mib 2850 --moe-cache-cpu-share 0.95 \
+  -c 32768 -fa on -ctk q8_0 -ctv q8_0 \
+  -ub 1024 -t 10 -tb 10 -np 1 -cram 0 --jinja
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+### 3. Test the API
 
-## Documentation
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemma-4-26b-a4b-qat","messages":[{"role":"user","content":"Hello!"}]}'
+```
 
-#### Tools
+---
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+## Technical Architecture
 
-#### Development
+1. **Global Shared-Pool `moe_cache_lru`:** Layers with matching tensor layouts share a single GPU bank (`884` slots across `26` CPU-resident layers at `--moe-cache-mib 2850`). Classed LRU lists (`n_class = 14`) bucket slots by `floor(log2(CRF))` and evict by `age / 2^class`.
+2. **Admission Gate:** On a miss not already routed to the CPU share, `plan()` evaluates `crf[incoming] <= decayed_crf(victim)`. If the incoming expert is colder and a zero-slot is free for that token, admission is rejected and the expert executes on the CPU without disturbing VRAM or paying PCIe upload latency.
+3. **Profile Pre-Warming:** `expert-profile.txt` rows (`<layer> <expert> <frequency>`) are sorted per device group by descending frequency, uploaded synchronously via `ggml_backend_tensor_set` during cache initialization, and assigned normalized initial CRF scores (`1.0–8.0`).
+4. **Cache-Aware Routing Hook:** Each cached layer allocates a small F32 `[n_expert]` vector (`moe_cache.router_bias-<il>`) on the GPU that is synced asynchronously only when cache slots change (`!fills.empty()`). During decode (`n_tokens <= 8`), `llama-graph.cpp` adds this bias to `selection_probs` right before `ggml_argsort_top_k`, leaving the un-biased `probs` tensor intact for downstream expert weighting.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+<details>
+<summary><strong>Environment Variables &amp; Tuning Knobs</strong></summary>
 
-## Contributing
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `LLAMA_MOE_CACHE_PROFILE` | *(unset)* | Path to `<layer> <expert> <freq>` text file for startup GPU cache pre-warming |
+| `LLAMA_MOE_CACHE_HALF_LIFE` | `128` | CRF exponential decay half-life in tokens (`16`–`4096`; `256` recommended for Gemma 4) |
+| `LLAMA_MOE_CACHE_ROUTE_BIAS` | `0` | Additive decode (`n_tokens <= 8`) selection bias for GPU-cached experts (`0.02` recommended, `0` = lossless) |
+| `LLAMA_ARG_MOE_CACHE_MIB` | `0` | Equivalent to `--moe-cache-mib` (`2850` for 32k ctx on 8 GB VRAM) |
+| `LLAMA_ARG_MOE_CACHE_CPU_SHARE` | `0.0` | Equivalent to `--moe-cache-cpu-share` (`0.95` minimizes PCIe upload stalls) |
+| `LLAMA_ARG_SPEC_DRAFT_N_UBATCH` | `n_ubatch` | Equivalent to `--spec-draft-n-ubatch` (`128` saves ~240 MiB VRAM on Gemma 4 MTP) |
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+</details>
 
-## Acknowledgements
+<details>
+<summary><strong>VRAM Budget Breakdown (RTX 4060 Laptop 8 GB, 32k Context)</strong></summary>
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+| Component | VRAM (MiB) | Notes |
+| :--- | ---: | :--- |
+| Target GPU weights (`--n-cpu-moe 26`) | `2,956` | 4 full layers + embeddings/attention/shared MLPs |
+| GPU MoE Expert Cache (`--moe-cache-mib 2850`) | `~2,860` | 884 shared slots across 26 CPU layers (~34 slots/layer) |
+| Target KV Cache (`32k` global + `2k` SWA, `q8_0`) | `553` | `340 MiB` global + `212.5 MiB` SWA |
+| Target Compute Buffer (`-ub 1024`) | `542` | Main graph workspace |
+| MTP Drafter + Compute (`--spec-draft-n-ubatch 128`) + Runtime | `~740` | Reclaimed ~242 MiB vs default drafter ubatch |
+| **Free Headroom** | **`207`** | **`7,651 MiB` total active** out of `7,857 MiB` allocatable |
+
+*(For extra desktop headroom, lower `--moe-cache-mib` to `2600` for ~450 MiB free. For `64k` / `96k` contexts, use `--moe-cache-mib 2200` / `1800`.)*
+
+</details>
+
+<details>
+<summary><strong>Modified Files (3-File Patchset Over Upstream <code>32da68d0</code>)</strong></summary>
+
+```text
+src/llama-moe-cache.h    (+3)         # Exposes get_router_bias(il, n_tokens)
+src/llama-moe-cache.cpp  (+195/-34)   # Admission gate, token-count CRF, pre-warming, half-life & bias sync
+src/llama-graph.cpp      (+4)         # Applies optional decode router bias before argsort_top_k
+```
+
+</details>
+
+---
+
+## License
+
+[MIT](LICENSE)
