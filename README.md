@@ -72,6 +72,31 @@ Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GB VRAM, SM 8.9, 128-bit b
 | **Cold Prefill** *(first run after startup)* | `568.43 tok/s` | `3,354.8 ms` | `6,296` experts (`10,043.47 MiB` total across runs) |
 | **Warm Prefill** *(page cache + MoE cache warm)* | **`955.84 tok/s`** | **`1,995.1 ms`** | Reuses GPU-resident slots without PCIe transfer |
 
+### `llama-benchy` Head-to-Head (Same Hardware, Same Flags)
+
+Apples-to-apples comparison across standard `--n-cpu-moe 22` (no MoE cache), stock upstream `32da68d0` `--moe-cache-mib`, and **Expert Cache v3** (all cached configs run with `--n-cpu-moe 26 --moe-cache-mib 2850 --moe-cache-cpu-share 0.95 --spec-draft-n-ubatch 128`):
+
+| Configuration | `pp512` | `tg128 @ pp512` | `tg512 @ pp512` | `pp2048` | `tg128 @ pp2048` | `tg512 @ pp2048` | Decode Hit Rate | Decode Uploaded |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Normal (`--n-cpu-moe 22`, no cache) | `460.97` / `527.42` | `51.22 tok/s` | `43.33 tok/s` | `851.06` / `1053.69` | `41.15 tok/s` | `40.30 tok/s` | — | — |
+| Stock upstream (`--moe-cache-mib 2850`) | `508.20` / `472.89` | `71.70 tok/s` | `64.10 tok/s` | `769.85` / `958.87` | `67.27 tok/s` | `59.66 tok/s` | `67.20%` | `44,341 MiB` |
+| Expert Cache v3 (`ROUTE_BIAS=0`, lossless) | `443.36` / `441.06` | `56.23 tok/s` | `66.19 tok/s` | `846.48` / `1033.49` | `66.90 tok/s` | `54.89 tok/s` | `65.38%` | `14,717 MiB` |
+| **Expert Cache v3 (`ROUTE_BIAS=0.02`, default)** | `495.07` / `404.66` | **`94.36 tok/s`** | **`91.90 tok/s`** | `896.31` / `837.53` | **`79.86 tok/s`** | **`79.56 tok/s`** | **`85.54%`** | **`2,587 MiB`** |
+| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max)** | `398.12` / `443.03` | `81.74 tok/s` | `89.68 tok/s` | `1005.60` / `824.73` | `73.77 tok/s` | `76.62 tok/s` | **`91.88%`** | **`1,340 MiB`** |
+
+<details>
+<summary><strong>Reproduce with <code>llama-benchy</code></strong></summary>
+
+```bash
+uvx llama-benchy \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model gemma-4-26b-a4b-qat \
+  --pp 512 2048 --tg 128 512 --exact-tg --runs 2 --format md
+```
+*(Run with a local `--book-url` serving repo documentation text across 2 runs per point after warmup.)*
+
+</details>
+
 ---
 
 ## Quick Start
