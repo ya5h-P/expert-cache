@@ -21,12 +21,6 @@
 > [!NOTE]
 > **Disclosure:** This branch (`expert-cache-v3`, based on upstream commit `32da68d0`) was developed and benchmarked with AI assistance. All patches live in just three files (`src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, and `src/llama-graph.cpp`).
 
-> [!TIP]
-> **Choosing `LLAMA_MOE_CACHE_ROUTE_BIAS`:**
-> - `0.02` *(recommended default)*: Fastest overall with MTP (`94.36 / 91.90 tok/s` at `pp512`, `79.86 / 79.56 tok/s` at `pp2048`, `85.54%` hit rate, lowest eval PPL).
-> - `0`: Exact lossless routing (`65.4%–68.4%` hit rate, **3× less** PCIe traffic than stock).
-> - `0.04`: Maximum hit rate (`91.88%`, **33× less** PCIe traffic); ideal without MTP—with MTP, slight target-vs-drafter drift reduces mean accepted length (`3.18` → `3.02`), making `0.02` faster end-to-end.
-
 ---
 
 ## Highlights
@@ -137,6 +131,12 @@ export LLAMA_MOE_CACHE_ROUTE_BIAS=0.02
   -c 32768 -fa on -ctk q8_0 -ctv q8_0 \
   -ub 1024 -t 10 -tb 10 -np 1 -cram 0 --jinja
 ```
+
+> [!TIP]
+> **Choosing `LLAMA_MOE_CACHE_ROUTE_BIAS`:**
+> - `0.02` *(recommended default)*: Fastest overall with MTP (`94.36 / 91.90 tok/s` at `pp512`, `79.86 / 79.56 tok/s` at `pp2048`, `85.54%` hit rate, lowest eval PPL).
+> - `0`: Exact lossless routing (`65.4%–68.4%` hit rate, **3× less** PCIe traffic than stock).
+> - `0.04`: Maximum hit rate (`91.88%`, **33× less** PCIe traffic); ideal without MTP—with MTP, slight target-vs-drafter drift reduces mean accepted length (`3.18` → `3.02`), making `0.02` faster end-to-end.
 
 ### 3. Test the API
 
