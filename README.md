@@ -2,7 +2,7 @@
 
 # llama.cpp — Expert Cache v3
 
-**Run 14 GB+ Mixture-of-Experts models at ~94–103 tok/s decode and ~956 tok/s prefill on an 8 GB GPU.**
+**Run 14 GB+ Mixture-of-Experts models up to 94.4 tok/s decode (+112% vs. `--n-cpu-moe`, +43% vs. stock MoE cache) on an 8 GB GPU.**
 
 *Upstream `llama.cpp` · Minimal 3-File Patch · Zero Cold-Start Thrash · SM 8.9 Tuned*
 
@@ -16,16 +16,16 @@
 
 ---
 
-**Expert Cache v3** builds on upstream `llama.cpp`'s native `llama_moe_cache` (`--moe-cache-mib` and `--moe-cache-cpu-share`) with a focused 3-file patchset that eliminates PCIe upload thrashing, pre-warms hot experts at startup, and optionally steers borderline router picks toward GPU-resident experts—achieving up to **91.99% cache hit rate** and **>2× speedup** over stock `llama.cpp` on an 8 GB laptop GPU.
+**Expert Cache v3** builds on upstream `llama.cpp`'s native `llama_moe_cache` (`--moe-cache-mib` and `--moe-cache-cpu-share`) with a focused 3-file patchset that eliminates PCIe upload thrashing, pre-warms hot experts at startup, and optionally steers borderline router picks toward GPU-resident experts—achieving **`94.36 / 91.90 tok/s`** in `llama-benchy`, **`85.5%–91.9%`** decode hit rates, and **17×–33× lower PCIe traffic** than stock upstream `llama_moe_cache` on an 8 GB laptop GPU.
 
 > [!NOTE]
 > **Disclosure:** This branch (`expert-cache-v3`, based on upstream commit `32da68d0`) was developed and benchmarked with AI assistance. All patches live in just three files (`src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, and `src/llama-graph.cpp`).
 
 > [!TIP]
-> **Lossless vs. Cache-Aware Routing:**
-> - Set `LLAMA_MOE_CACHE_ROUTE_BIAS=0` for **bit-exact lossless routing** (~79–81 tok/s, `68.4%` hit rate).
-> - Use `LLAMA_MOE_CACHE_ROUTE_BIAS=0.02` *(recommended default)* for **~94–100 tok/s** and **`85.65%` hit rate** with no perplexity regression.
-> - Use `LLAMA_MOE_CACHE_ROUTE_BIAS=0.04` for **~96–103 tok/s** and **`91.99%` hit rate** (nearly full-VRAM throughput).
+> **Choosing `LLAMA_MOE_CACHE_ROUTE_BIAS`:**
+> - `0.02` *(recommended default)*: Fastest overall with MTP (`94.36 / 91.90 tok/s` at `pp512`, `79.86 / 79.56 tok/s` at `pp2048`, `85.54%` hit rate, lowest eval PPL).
+> - `0`: Exact lossless routing (`65.4%–68.4%` hit rate, **3× less** PCIe traffic than stock).
+> - `0.04`: Maximum hit rate (`91.88%`, **33× less** PCIe traffic); ideal without MTP—with MTP, slight target-vs-drafter drift reduces mean accepted length (`3.18` → `3.02`), making `0.02` faster end-to-end.
 
 ---
 
@@ -53,28 +53,9 @@
 
 Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GB VRAM, SM 8.9, 128-bit bus), **Intel Core i7-13620H** (10 cores), 16 GB RAM, running **Gemma 4 26B-A4B** (`UD-Q4_K_XL`, 14 GB) + **MTP Q4_0** drafter (`DRAFT_N=4`) at **32k context** (`-c 32768 -fa on -ctk q8_0 -ctv q8_0 -ub 1024 -np 1`).
 
-### Decode Throughput, Hit Rate & Perplexity (`2 × 1,024` Tokens: Code + Prose)
+### `llama-benchy` Head-to-Head (Headline Results)
 
-| Configuration | Code (`1024` tok) | Prose (`1024` tok) | Decode Hit Rate | Decode Uploaded | Eval PPL (`-b 4 -ub 4`) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Stock upstream (no MoE cache, `--n-cpu-moe 22`) | `46.76 tok/s` *(160t)* | — | — | — | `47.25 +/- 5.76` |
-| Stock upstream (`--moe-cache-mib 2400 --moe-cache-cpu-share 0.5`) | `49.19 tok/s` *(160t)* | — | `56.97%` | `34,505 MiB` *(320t)* | — |
-| **Expert Cache v3 — Lossless (`ROUTE_BIAS=0`)** | `81.19 tok/s` | `79.04 tok/s` | `68.39%` | `7,335 MiB` | `46.73 +/- 5.66` |
-| Expert Cache v3 (`ROUTE_BIAS=0.005`) | `87.42 tok/s` | `84.11 tok/s` | `75.69%` | `4,451 MiB` | `43.61 +/- 5.23` |
-| Expert Cache v3 (`ROUTE_BIAS=0.01`) | `86.61 tok/s` | `86.71 tok/s` | `80.21%` | `3,497 MiB` | `43.24 +/- 5.21` |
-| **Expert Cache v3 (`ROUTE_BIAS=0.02`, default)** | **`100.05 tok/s`** | **`93.52 tok/s`** | **`85.65%`** | **`2,189 MiB`** | **`38.34 +/- 4.49`** |
-| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max speed)** | **`102.50 tok/s`** | **`95.94 tok/s`** | **`91.99%`** | **`1,139 MiB`** | `40.24 +/- 4.64` |
-
-### Long-Prompt Prefill (`1,907` Tokens, `-ub 1024`, `cache_prompt: false`)
-
-| Phase | Throughput | Latency | GPU-to-GPU Cache Reuse |
-| :--- | ---: | ---: | :--- |
-| **Cold Prefill** *(first run after startup)* | `568.43 tok/s` | `3,354.8 ms` | `6,296` experts (`10,043.47 MiB` total across runs) |
-| **Warm Prefill** *(page cache + MoE cache warm)* | **`955.84 tok/s`** | **`1,995.1 ms`** | Reuses GPU-resident slots without PCIe transfer |
-
-### `llama-benchy` Head-to-Head (Same Hardware, Same Flags)
-
-Apples-to-apples comparison across standard `--n-cpu-moe 22` (no MoE cache), stock upstream `32da68d0` `--moe-cache-mib`, and **Expert Cache v3** (all cached configs run with `--n-cpu-moe 26 --moe-cache-mib 2850 --moe-cache-cpu-share 0.95 --spec-draft-n-ubatch 128`):
+Apples-to-apples comparison across normal `--n-cpu-moe 22` (no MoE cache), stock upstream `32da68d0` `--moe-cache-mib`, and **Expert Cache v3** (all cached configs run with `--n-cpu-moe 26 --moe-cache-mib 2850 --moe-cache-cpu-share 0.95 --spec-draft-n-ubatch 128`):
 
 | Configuration | `pp512` | `tg128 @ pp512` | `tg512 @ pp512` | `pp2048` | `tg128 @ pp2048` | `tg512 @ pp2048` | Decode Hit Rate | Decode Uploaded |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -82,7 +63,9 @@ Apples-to-apples comparison across standard `--n-cpu-moe 22` (no MoE cache), sto
 | Stock upstream (`--moe-cache-mib 2850`) | `508.20` / `472.89` | `71.70 tok/s` | `64.10 tok/s` | `769.85` / `958.87` | `67.27 tok/s` | `59.66 tok/s` | `67.20%` | `44,341 MiB` |
 | Expert Cache v3 (`ROUTE_BIAS=0`, lossless) | `443.36` / `441.06` | `56.23 tok/s` | `66.19 tok/s` | `846.48` / `1033.49` | `66.90 tok/s` | `54.89 tok/s` | `65.38%` | `14,717 MiB` |
 | **Expert Cache v3 (`ROUTE_BIAS=0.02`, default)** | `495.07` / `404.66` | **`94.36 tok/s`** | **`91.90 tok/s`** | `896.31` / `837.53` | **`79.86 tok/s`** | **`79.56 tok/s`** | **`85.54%`** | **`2,587 MiB`** |
-| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max)** | `398.12` / `443.03` | `81.74 tok/s` | `89.68 tok/s` | `1005.60` / `824.73` | `73.77 tok/s` | `76.62 tok/s` | **`91.88%`** | **`1,340 MiB`** |
+| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max hit)** | `398.12` / `443.03` | `81.74 tok/s` | `89.68 tok/s` | `1005.60` / `824.73` | `73.77 tok/s` | `76.62 tok/s` | **`91.88%`** | **`1,340 MiB`** |
+
+* **Why `0.02` beats `0.04` on decode speed:** At `85.54%` hit rate (`0.02`), only ~1.1 misses/layer remain and most overlap behind GPU compute. Pushing bias to `0.04` raises hit rate to `91.88%` but drifts the target slightly from the unbiased MTP drafter (`mean accepted len` drops `3.18` → `3.02`), requiring ~5.9% more verify steps.
 
 <details>
 <summary><strong>Reproduce with <code>llama-benchy</code></strong></summary>
@@ -96,6 +79,25 @@ uvx llama-benchy \
 *(Run with a local `--book-url` serving repo documentation text across 2 runs per point after warmup.)*
 
 </details>
+
+### Long-Generation Throughput & Perplexity Validation (`2 × 1,024` Tokens: Code + Prose)
+
+| Configuration | Code (`1024` tok) | Prose (`1024` tok) | Decode Hit Rate | Decode Uploaded | Eval PPL (`-b 4 -ub 4`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Stock upstream (no MoE cache, `--n-cpu-moe 22`) | `46.76 tok/s` *(160t)* | — | — | — | `47.25 +/- 5.76` |
+| Stock upstream (`--moe-cache-mib 2400 --moe-cache-cpu-share 0.5`) | `49.19 tok/s` *(160t)* | — | `56.97%` | `34,505 MiB` *(320t)* | — |
+| **Expert Cache v3 — Lossless (`ROUTE_BIAS=0`)** | `81.19 tok/s` | `79.04 tok/s` | `68.39%` | `7,335 MiB` | `46.73 +/- 5.66` |
+| Expert Cache v3 (`ROUTE_BIAS=0.005`) | `87.42 tok/s` | `84.11 tok/s` | `75.69%` | `4,451 MiB` | `43.61 +/- 5.23` |
+| Expert Cache v3 (`ROUTE_BIAS=0.01`) | `86.61 tok/s` | `86.71 tok/s` | `80.21%` | `3,497 MiB` | `43.24 +/- 5.21` |
+| **Expert Cache v3 (`ROUTE_BIAS=0.02`, default)** | **`100.05 tok/s`** | **`93.52 tok/s`** | **`85.65%`** | **`2,189 MiB`** | **`38.34 +/- 4.49`** |
+| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max hit)** | **`102.50 tok/s`** | **`95.94 tok/s`** | **`91.99%`** | **`1,139 MiB`** | `40.24 +/- 4.64` |
+
+### Long-Prompt Prefill (`1,907` Tokens, `-ub 1024`, `cache_prompt: false`)
+
+| Phase | Throughput | Latency | GPU-to-GPU Cache Reuse |
+| :--- | ---: | ---: | :--- |
+| **Cold Prefill** *(first run after startup)* | `568.43 tok/s` | `3,354.8 ms` | `6,296` experts (`10,043.47 MiB` total across runs) |
+| **Warm Prefill** *(page cache + MoE cache warm)* | **`955.84 tok/s`** | **`1,995.1 ms`** | Reuses GPU-resident slots without PCIe transfer |
 
 ---
 
