@@ -31,19 +31,19 @@
 
 ## Highlights
 
-### ⚡ TinyLFU-Style Admission Gate & Token-Weighted CRF
+###  TinyLFU-Style Admission Gate & Token-Weighted CRF
 - **No Blind Evictions:** Incoming cache misses are only admitted if their decayed Combined Recency & Frequency (`CRF`) score exceeds the selected eviction victim's score; colder one-hit wonders run on the CPU instead of polluting VRAM or stalling PCIe.
 - **Batch-Aware Frequency Updates:** During speculative verification (`n_tokens > 1`), an expert's CRF increases by the exact number of tokens in the ubatch that selected it rather than a flat `+1`, keeping core experts protected across MTP verify batches.
 
-### 🔥 Startup Profile Pre-Warming & Tunable Decay
+###  Startup Profile Pre-Warming & Tunable Decay
 - **Zero-Wait Warm Start (`LLAMA_MOE_CACHE_PROFILE`):** Pre-loads the top-ranked experts from an `expert-profile.txt` frequency profile directly into GPU cache slots and seeds their initial CRF scores at startup, lifting cold-start hit rates and cutting initial PCIe uploads by **59%**.
 - **Runtime Decay Tuning (`LLAMA_MOE_CACHE_HALF_LIFE`):** Adjusts the exponential CRF half-life (default `128` tokens; `256` tuned for Gemma 4) without recompiling.
 
-### 🎯 Cache-Aware Decode Routing (`LLAMA_MOE_CACHE_ROUTE_BIAS`)
+###  Cache-Aware Decode Routing (`LLAMA_MOE_CACHE_ROUTE_BIAS`)
 - **Selection-Only Bias:** Adds a small configurable bias `δ` to `selection_probs` for GPU-cached experts during decode (`n_tokens <= 8`) right before `top-k` selection.
 - **True Router Weights Preserved:** The underlying `probs` tensor used to weight the chosen experts' outputs remains untouched, swapping only borderline ties while keeping perplexity intact.
 
-### 🧩 Native Upstream Synergy
+###  Native Upstream Synergy
 - **Prefill / Decode Split:** Small batches (`n_tokens <= 32`) execute hybrid GPU-cached + CPU-miss evaluation concurrently; large prefill batches (`n_tokens >= 32`) offload full `MUL_MAT_ID` to the GPU and copy cached experts **GPU-to-GPU** from `moe_cache`.
 - **SM 8.9 (Ada Lovelace) Tuning:** Built with `-DCMAKE_CUDA_ARCHITECTURES=89` for native `MMVQ`/`MMVF` dispatch and Ada FlashAttention Stream-K + vector quantized-KV kernels, paired with `--spec-draft-n-ubatch 128` to reclaim ~240 MiB of drafter compute VRAM for extra expert slots.
 
