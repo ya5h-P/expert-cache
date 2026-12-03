@@ -84,8 +84,8 @@ Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GB VRAM, SM 8.9, 128-bit b
 ### 1. Build for Your GPU Architecture
 
 ```bash
-git clone -b expert-cache-v3 https://github.com/ya5h-P/llama.cpp.git
-cd llama.cpp
+git clone https://github.com/ya5h-P/expert-cache.git
+cd expert-cache
 
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)" --target llama-server llama-bench llama-cli
