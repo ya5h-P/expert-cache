@@ -2311,6 +2311,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
     sched->last_skipped_zero = NULL;
+    bool next_split_checked = false;
     bool next_split_skipped = false;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
@@ -2318,9 +2319,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
-        const bool skip_this = next_split_skipped || (sched->callback_skip_split != NULL &&
+        const bool skip_this = next_split_checked ? next_split_skipped : (sched->callback_skip_split != NULL &&
                 ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
                 sched->callback_skip_split(&split->graph, sched->callback_skip_split_user_data));
+        next_split_checked = false;
         next_split_skipped = false;
         if (skip_this) {
             struct ggml_tensor * out = NULL;
@@ -2393,11 +2395,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
         // run prefetch after the copy callback so callback_skip_split can see whether the next CPU miss split is empty
+        bool skip_next = false;
         if (sched->callback_skip_split != NULL && split_id + 1 < sched->n_splits &&
-                ggml_backend_dev_type(ggml_backend_get_device(sched->backends[splits[split_id + 1].backend_id])) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-                sched->callback_skip_split(&splits[split_id + 1].graph, sched->callback_skip_split_user_data)) {
-            next_split_skipped = true;
-        } else {
+                ggml_backend_dev_type(ggml_backend_get_device(sched->backends[splits[split_id + 1].backend_id])) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            next_split_checked = true;
+            skip_next = sched->callback_skip_split(&splits[split_id + 1].graph, sched->callback_skip_split_user_data);
+            next_split_skipped = skip_next;
+        }
+        if (!skip_next) {
             ggml_backend_sched_prefetch_inputs(sched, split_id);
         }
 
