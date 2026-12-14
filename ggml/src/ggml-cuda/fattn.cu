@@ -5,6 +5,8 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <cstdlib>
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -801,14 +803,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
-                if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
-                    if (Q->ne[1] <= 2) {
-                        return BEST_FATTN_KERNEL_VEC;
-                    }
-                } else {
-                    if (Q->ne[1] == 1) {
-                        return BEST_FATTN_KERNEL_VEC;
-                    }
+                static const int64_t fa_vec_max_q = []() {
+                    const char * env = std::getenv("GGML_CUDA_FA_VEC_MAX_Q");
+                    const long v = env ? std::strtol(env, nullptr, 10) : 0;
+                    return v > 0 ? (int64_t) v : 0;
+                }();
+                const int64_t max_q = fa_vec_max_q > 0 ? fa_vec_max_q : (cc >= GGML_CUDA_CC_ADA_LOVELACE ? 2 : 1);
+                if (Q->ne[1] <= max_q && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
+                    return BEST_FATTN_KERNEL_VEC;
                 }
             }
             if (!gqa_opt_applies && Q->ne[1] == 1) {

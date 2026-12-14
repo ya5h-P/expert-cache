@@ -17,11 +17,17 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 //
 // llama_context
@@ -761,6 +767,7 @@ void llama_context::sched_new(const sched_params & params) {
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_skip_split_callback(sched.get(), sched_skip_split, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
@@ -3181,6 +3188,11 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
+bool llama_context::sched_skip_split(struct ggml_cgraph * graph, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    return lctx->moe_cache && lctx->moe_cache->should_skip_split(graph);
+}
+
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
@@ -3267,6 +3279,38 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         first = last + 1;
     }
+
+    if (!st.prefetch_init) {
+        st.prefetch_init = true;
+        const char * env = std::getenv("LLAMA_EXPERT_PREFETCH");
+        st.prefetch_enabled = (env != nullptr && env[0] == '1');
+        if (st.prefetch_enabled) {
+            const ggml_tensor * prev = nullptr;
+            const uint32_t n_layer = lctx->model.hparams.n_layer();
+            for (uint32_t il = 0; il < n_layer && il < lctx->model.layers.size(); ++il) {
+                const auto & layer = lctx->model.layers[il];
+                for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+                    if (t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) && t->data != nullptr) {
+                        if (prev != nullptr) {
+                            st.next_host_expert[prev] = t;
+                        }
+                        prev = t;
+                    }
+                }
+            }
+        }
+    }
+#ifdef __linux__
+    if (st.prefetch_enabled) {
+        const auto it_next = st.next_host_expert.find(src);
+        if (it_next != st.next_host_expert.end()) {
+            const ggml_tensor * next = it_next->second;
+            const uintptr_t addr = (uintptr_t) next->data;
+            const uintptr_t aligned = addr & ~(uintptr_t) 4095;
+            madvise((void *) aligned, ggml_nbytes(next) + (addr - aligned), MADV_WILLNEED);
+        }
+    }
+#endif
 
     return true;
 }

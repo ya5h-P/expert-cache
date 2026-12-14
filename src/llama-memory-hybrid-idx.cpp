@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -499,7 +500,14 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
-        st.n_new   = st.n_pool_real;
+        uint32_t reserve_new_max = 512u;
+        if (const char * env = std::getenv("LLAMA_QSA_RESERVE_NEW_MAX")) {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v > 0) {
+                reserve_new_max = (uint32_t) v;
+            }
+        }
+        st.n_new   = std::min(st.n_pool_real, reserve_new_max);
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;

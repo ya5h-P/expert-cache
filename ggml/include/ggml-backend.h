@@ -394,6 +394,10 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // Optional callback to skip executing a CPU split when its result is known to be all zero
+    typedef bool (*ggml_backend_sched_skip_split_callback)(struct ggml_cgraph * graph, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_skip_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_skip_split_callback callback, void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 

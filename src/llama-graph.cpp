@@ -2520,7 +2520,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
         if (ggml_tensor * cache_bias = moe_cache ? moe_cache->get_router_bias(il, n_tokens) : nullptr) {
-            selection_probs = ggml_add(ctx0, selection_probs, cache_bias);
+            selection_probs = moe_cache->is_route_bias_mul()
+                ? ggml_mul(ctx0, selection_probs, cache_bias)
+                : ggml_add(ctx0, selection_probs, cache_bias);
             cb(selection_probs, "ffn_moe_probs_cache_biased", il);
         }
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]

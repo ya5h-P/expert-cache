@@ -736,7 +736,9 @@ struct llama_mmap::impl {
             }
         };
 
-        if (prefetch > 0) {
+        const char * mmap_rand_env = std::getenv("LLAMA_MMAP_RANDOM");
+        const bool mmap_random = mmap_rand_env != nullptr && mmap_rand_env[0] == '1';
+        if (prefetch > 0 && !mmap_random) {
             for (const auto & range : ranges_complement(lazy_ranges, std::min(file->size(), prefetch))) {
                 advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
             }
@@ -744,7 +746,7 @@ struct llama_mmap::impl {
         for (const auto & range : lazy_ranges) {
             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
         }
-        if (numa) {
+        if (numa || mmap_random) {
             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
                         strerror(errno));
