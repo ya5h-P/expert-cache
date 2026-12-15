@@ -10,7 +10,7 @@
 [![CUDA: SM 8.9+](https://img.shields.io/badge/CUDA-SM%208.9%2B-76B900?logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f5b759.svg)](LICENSE)
 
-[Highlights](#highlights) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Technical Architecture](#technical-architecture)
+[Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Technical Info](#technical-info)
 
 </div>
 
@@ -23,46 +23,13 @@
 
 ---
 
-## Highlights
-
-###  TinyLFU-Style Admission Gate & Token-Weighted CRF
-- **No Blind Evictions:** Incoming cache misses are only admitted if their decayed Combined Recency & Frequency (`CRF`) score exceeds the selected eviction victim's score; colder one-hit wonders run on the CPU instead of polluting VRAM or stalling PCIe.
-- **Batch-Aware Frequency Updates:** During speculative verification (`n_tokens > 1`), an expert's CRF increases by the exact number of tokens in the ubatch that selected it rather than a flat `+1`, keeping core experts protected across MTP verify batches.
-
-###  Startup Profile Pre-Warming & Tunable Decay
-- **Zero-Wait Warm Start (`LLAMA_MOE_CACHE_PROFILE`):** Pre-loads the top-ranked experts from an `expert-profile.txt` frequency profile directly into GPU cache slots and seeds their initial CRF scores at startup, lifting cold-start hit rates and cutting initial PCIe uploads by **59%**.
-- **Runtime Decay Tuning (`LLAMA_MOE_CACHE_HALF_LIFE`):** Adjusts the exponential CRF half-life (default `128` tokens; `256` tuned for Gemma 4) without recompiling.
-
-###  Cache-Aware Decode Routing (`LLAMA_MOE_CACHE_ROUTE_BIAS`)
-- **Selection-Only Bias:** Adds a small configurable bias `δ` to `selection_probs` for GPU-cached experts during decode (`n_tokens <= 8`) right before `top-k` selection.
-- **True Router Weights Preserved:** The underlying `probs` tensor used to weight the chosen experts' outputs remains untouched, swapping only borderline ties while keeping perplexity intact.
-
-###  Zero-Overhead Empty CPU Split Skip & In-Place Merge
-- **Skip Empty CPU Splits (`should_skip_split`):** When `MOE_CACHE_CPU_SHARE > 0` leaves zero misses for the CPU on a layer (~86.7% of layers on Qwen4, ~22.6% on Gemma 4), `ggml_backend_sched` skips the CPU split altogether, suppresses the preceding GPU→CPU input prefetch, skips the `zero_buf` H2D copy, and switches `build_experts` to `ggml_add_inplace` so `ggml_graph_view` skips the merge `ADD` node cleanly without invalidating CUDA graphs—lifting Qwen4 `CPU_SHARE=0.95` `tg256` decode from **`29.4–38.4` to `46.5–50.2 tok/s`**.
-
-###  Lighter Sync & Pinned D2H Readback
-- **Event-Based Readback & Single-Sync Copy:** Replaces full `cudaStreamSynchronize` during D2H expert-ID readback (`ids_buf` in pinned `CUDA_Host`) with a per-device `ggml_backend_event_t`, and reorders `callback_copy` before fallback `ggml_backend_synchronize(split_backend)` to halve redundant decode synchronizations.
-
-###  Routing & Prefill Controls
-- **Edge-Layer & Read-Only Prefill Guards:** `LLAMA_MOE_CACHE_ROUTE_BIAS_SKIP_EDGES=1` disables router bias on first/last layers (improving Gemma 4 hit rate to `90.90%` with `22.58%` skipped CPU splits), `LLAMA_MOE_CACHE_RO_PREFILL=1` prevents prefill batches (`> 8` tokens) from evicting decode slots, and `LLAMA_MOE_CACHE_ROUTE_BIAS_MODE=mul`, `LLAMA_MOE_CACHE_ADMIT_RATIO`, and `LLAMA_MOE_CACHE_CPU_MIN_MISS` offer fine-grained admission tuning.
-
-###  Long-Context Qwen4 VRAM & Prefill Optimizations
-- **No F16 K/V Dequant Scratch (`GGML_CUDA_FA_VEC_MAX_Q=1024`):** Lets Ada's quantized-KV vector FlashAttention kernel handle `q4_0` KV beyond `Q->ne[1] = 2`, cutting `ctx_tgt + ctx_dft` compute buffers at `256k` from `846.3 + 537.5 MiB` → **`346.3 + 49.1 MiB`** (**`~980 MiB` VRAM saved**, doubling `256k` MoE cache to `1,950 MiB`).
-- **Engine & Tokenizer Support:** Caps QSA `kpool` reserve scratch (`LLAMA_QSA_RESERVE_NEW_MAX`, default `512`, always-on), skips NextN/MTP layers (`il >= n_layer`) in `ctx_tgt`'s MoE cache, adds `LLAMA_EXPERT_PREFETCH=1` (`madvise(MADV_WILLNEED)` next host expert during `copy_experts` prefill, trimming `pp2048` TTFT ~4.5%), `LLAMA_MMAP_RANDOM=1` for `mmap` thrash control, and native `qwen4` pre-tokenizer support.
-
-###  Native Upstream Synergy
-- **Prefill / Decode Split:** Small batches (`n_tokens <= 32`) execute hybrid GPU-cached + CPU-miss evaluation concurrently; large prefill batches (`n_tokens >= 32`) offload full `MUL_MAT_ID` to the GPU and copy cached experts **GPU-to-GPU** from `moe_cache`.
-- **SM 8.9 (Ada Lovelace) Tuning:** Built with `-DCMAKE_CUDA_ARCHITECTURES=89` for native `MMVQ`/`MMVF` dispatch and Ada FlashAttention Stream-K + vector quantized-KV kernels, paired with `--spec-draft-n-ubatch 128` to reclaim ~240 MiB of drafter compute VRAM for extra expert slots.
-
----
-
 ## Benchmarks
 
-Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GB VRAM, SM 8.9, 128-bit bus), **Intel Core i7-13620H** (10 cores), 16 GB RAM, running **Gemma 4 26B-A4B** (`UD-Q4_K_XL`, 14 GB) + **MTP Q4_0** drafter (`DRAFT_N=4`) at **32k context** (`-c 32768 -fa on -ctk q8_0 -ctv q8_0 -ub 1024 -np 1`).
+Measured on **NVIDIA GeForce RTX 4060 Laptop GPU** (8 GB VRAM, SM 8.9, 128-bit bus), **Intel Core i7-13620H** (10 cores), 16 GB RAM.
 
-### `llama-benchy` Head-to-Head (Headline Results)
+### Gemma 4 26B-A4B — `llama-benchy` Head-to-Head (`32k` Context)
 
-Apples-to-apples comparison across normal `--n-cpu-moe 22` (no MoE cache), stock upstream `32da68d0` `--moe-cache-mib`, **Expert Cache v3** (baseline rows), and **Expert Cache v4** (updated callout below); all cached configs run with `--n-cpu-moe 26 --moe-cache-mib 2850 --moe-cache-cpu-share 0.95 --spec-draft-n-ubatch 128`:
+Running **Gemma 4 26B-A4B** (`UD-Q4_K_XL`, 14 GB) + **MTP Q4_0** drafter (`DRAFT_N=4`) at **32k context** (`-c 32768 -fa on -ctk q8_0 -ctv q8_0 -ub 1024 -np 1`). All cached configs use `--n-cpu-moe 26 --moe-cache-mib 2850 --moe-cache-cpu-share 0.95 --spec-draft-n-ubatch 128`:
 
 | Configuration | `pp512` | `tg128 @ pp512` | `tg512 @ pp512` | `pp2048` | `tg128 @ pp2048` | `tg512 @ pp2048` | Decode Hit Rate | Decode Uploaded |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -88,30 +55,9 @@ uvx llama-benchy \
 
 </details>
 
-### Long-Generation Throughput & Perplexity Validation (`2 × 1,024` Tokens: Code + Prose)
-
-| Configuration | Code (`1024` tok) | Prose (`1024` tok) | Decode Hit Rate | Decode Uploaded | Eval PPL (`-b 4 -ub 4`) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Stock upstream (no MoE cache, `--n-cpu-moe 22`) | `46.76 tok/s` *(160t)* | — | — | — | `47.25 +/- 5.76` |
-| Stock upstream (`--moe-cache-mib 2400 --moe-cache-cpu-share 0.5`) | `49.19 tok/s` *(160t)* | — | `56.97%` | `34,505 MiB` *(320t)* | — |
-| **Expert Cache v3 — Lossless (`ROUTE_BIAS=0`)** | `81.19 tok/s` | `79.04 tok/s` | `68.39%` | `7,335 MiB` | `46.73 +/- 5.66` |
-| Expert Cache v3 (`ROUTE_BIAS=0.005`) | `87.42 tok/s` | `84.11 tok/s` | `75.69%` | `4,451 MiB` | `43.61 +/- 5.23` |
-| Expert Cache v3 (`ROUTE_BIAS=0.01`) | `86.61 tok/s` | `86.71 tok/s` | `80.21%` | `3,497 MiB` | `43.24 +/- 5.21` |
-| **Expert Cache v3 (`ROUTE_BIAS=0.02`, default)** | **`100.05 tok/s`** | **`93.52 tok/s`** | **`85.65%`** | **`2,189 MiB`** | **`38.34 +/- 4.49`** |
-| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max hit)** | **`102.50 tok/s`** | **`95.94 tok/s`** | **`91.99%`** | **`1,139 MiB`** | `40.24 +/- 4.64` |
-
-*(Note: Treat `ROUTE_BIAS` as a speed/quality knob rather than a guaranteed accuracy improvement. Perplexity impact is non-monotonic and corpus/domain-dependent—on independent markdown/docs corpora, `0.02` did not always reproduce the lowest PPL—though keeping `probs` unbiased prevents catastrophic perplexity collapse. Use `ROUTE_BIAS=0` for exact lossless routing.)*
-
-### Long-Prompt Prefill (`1,907` Tokens, `-ub 1024`, `cache_prompt: false`)
-
-| Phase | Throughput | Latency | GPU-to-GPU Cache Reuse |
-| :--- | ---: | ---: | :--- |
-| **Cold Prefill** *(first run after startup)* | `568.43 tok/s` | `3,354.8 ms` | `6,296` experts (`10,043.47 MiB` total across runs) |
-| **Warm Prefill** *(page cache + MoE cache warm)* | **`955.84 tok/s`** | **`1,995.1 ms`** | Reuses GPU-resident slots without PCIe transfer |
-
 ### Qwen4 35B-A3B (`UD-IQ4_XS`, 256 Experts, Embedded `blk.40` MTP, `--lazy-mode on`)
 
-Measured on the same **RTX 4060 Laptop GPU** (`8 GB` VRAM) + **i7-13620H** with `-ngl 99 --n-cpu-moe 40 -c 32768 -fa on -ctk q4_0 -ctv q4_0 -ctkd q4_0 -ctvd q4_0 --spec-type draft-mtp --spec-draft-n-max 2`, `HALF_LIFE=256`, `ROUTE_BIAS=0.02`, `RO_PREFILL=1`, `GGML_CUDA_FA_VEC_MAX_Q=1024`, and `expert-profile.txt` pre-warming:
+Measured with `-ngl 99 --n-cpu-moe 40 -c 32768 -fa on -ctk q4_0 -ctv q4_0 -ctkd q4_0 -ctvd q4_0 --spec-type draft-mtp --spec-draft-n-max 2`, `HALF_LIFE=256`, `ROUTE_BIAS=0.02`, `RO_PREFILL=1`, `GGML_CUDA_FA_VEC_MAX_Q=1024`, and `expert-profile.txt` pre-warming:
 
 | Configuration (`32k` ctx, `llama-benchy --runs 2`) | `pp512` | `tg128 @ pp512` | `tg256 @ pp512` | `pp2048` | `tg128 @ pp2048` | `tg256 @ pp2048` | Notes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -132,26 +78,69 @@ Eliminating full-context `F16` K/V dequant scratch in `fattn.cu` reclaims `128�
 | **`-ctx 128k`** | `512 / 64` | `2,400 → 2,950 MiB` (`+550 MiB`) | `1,475 → 1,814` (`+23%`) | `7,327 / 531 MiB` | `98.88% → 99.12%` |
 | **`-ctx 256k`** | `256 / 32` | **`950 → 1,950 MiB` (`+1,000 MiB`)** | **`583 → 1,199` (`+106%`)** | `7,331 / 527 MiB` | **`96.44% → 98.64%`** *(compute `846.3+537.5 → 346.3+49.1 MiB`)* |
 
+#### Optional Module: Rolling Layer-Major Prefill (`LLAMA_ROLLING_PREFILL=1`, Qwen4)
+
+Standalone optional runtime module (`llama_rolling_prefill`) that flips multi-ubatch prompts (`n_tokens > n_ubatch`) to **layer-major execution** — streaming each host-mmapped expert layer once across all ubatches in the batch via a 2-slot double-buffered GPU ring borrowed from `llama_moe_cache` (`0` extra weight VRAM), then restoring the warm decode MoE cache profile cleanly afterward. Byte-for-byte identical outputs vs. standard prefill (safe no-op on architectures without a rolling graph builder, such as Gemma 4):
+
+| Benchmark (`Qwen4 35B-A3B`, `-b 8192 -ub 1024`) | Before (`LLAMA_ROLLING_PREFILL=0`) | After (`LLAMA_ROLLING_PREFILL=1`) | Speedup | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **`llama-benchy` `pp4096`** *(server + MTP)* | `138.01 ± 2.01 t/s` (`29.68 s`) | **`194.76 ± 0.76 t/s`** (`21.03 s`) | **`1.41×`** | `tg128` unchanged (`64.02 → 64.41 t/s`) |
+| **`llama-benchy` `pp8192`** *(server + MTP)* | `136.48 ± 0.77 t/s` (`60.02 s`) | **`269.61 ± 0.80 t/s`** (`30.38 s`) | **`1.98×`** | Rolling `7,151`-tok chunk `49.1 s → 16.7 s`; `tg128` ~`49–55 t/s` |
+| **`llama-completion` `4,225` tok** | `245.67 tok/s` (`17.20 s`) | **`566.61–581.28 tok/s`** (`7.27–7.46 s`) | **`2.31–2.37×`** | `diff` 0 vs. baseline; `98.92%` decode hit rate |
+| **`llama-completion` `8,028` tok** | `276.95 tok/s` (`28.99 s`) | **`692.30 tok/s`** (`11.60 s`) | **`2.50×`** | `diff` 0 vs. baseline; `31.07 tok/s` decode (`98.87%` hit rate) |
+
+### Perplexity & Prefill Validation (Gemma 4 26B-A4B)
+
+<details>
+<summary><strong>Long-Generation Throughput &amp; Perplexity Validation (<code>2 × 1,024</code> Tokens: Code + Prose)</strong></summary>
+
+| Configuration | Code (`1024` tok) | Prose (`1024` tok) | Decode Hit Rate | Decode Uploaded | Eval PPL (`-b 4 -ub 4`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Stock upstream (no MoE cache, `--n-cpu-moe 22`) | `46.76 tok/s` *(160t)* | — | — | — | `47.25 +/- 5.76` |
+| Stock upstream (`--moe-cache-mib 2400 --moe-cache-cpu-share 0.5`) | `49.19 tok/s` *(160t)* | — | `56.97%` | `34,505 MiB` *(320t)* | — |
+| **Expert Cache v3 — Lossless (`ROUTE_BIAS=0`)** | `81.19 tok/s` | `79.04 tok/s` | `68.39%` | `7,335 MiB` | `46.73 +/- 5.66` |
+| Expert Cache v3 (`ROUTE_BIAS=0.005`) | `87.42 tok/s` | `84.11 tok/s` | `75.69%` | `4,451 MiB` | `43.61 +/- 5.23` |
+| Expert Cache v3 (`ROUTE_BIAS=0.01`) | `86.61 tok/s` | `86.71 tok/s` | `80.21%` | `3,497 MiB` | `43.24 +/- 5.21` |
+| **Expert Cache v3 (`ROUTE_BIAS=0.02`, default)** | **`100.05 tok/s`** | **`93.52 tok/s`** | **`85.65%`** | **`2,189 MiB`** | **`38.34 +/- 4.49`** |
+| **Expert Cache v3 (`ROUTE_BIAS=0.04`, max hit)** | **`102.50 tok/s`** | **`95.94 tok/s`** | **`91.99%`** | **`1,139 MiB`** | `40.24 +/- 4.64` |
+
+*(Note: Treat `ROUTE_BIAS` as a speed/quality knob rather than a guaranteed accuracy improvement. Perplexity impact is non-monotonic and corpus/domain-dependent—on independent markdown/docs corpora, `0.02` did not always reproduce the lowest PPL—though keeping `probs` unbiased prevents catastrophic perplexity collapse. Use `ROUTE_BIAS=0` for exact lossless routing.)*
+
+</details>
+
+<details>
+<summary><strong>Long-Prompt Prefill (<code>1,907</code> Tokens, <code>-ub 1024</code>, <code>cache_prompt: false</code>)</strong></summary>
+
+| Phase | Throughput | Latency | GPU-to-GPU Cache Reuse |
+| :--- | ---: | ---: | :--- |
+| **Cold Prefill** *(first run after startup)* | `568.43 tok/s` | `3,354.8 ms` | `6,296` experts (`10,043.47 MiB` total across runs) |
+| **Warm Prefill** *(page cache + MoE cache warm)* | **`955.84 tok/s`** | **`1,995.1 ms`** | Reuses GPU-resident slots without PCIe transfer |
+
+</details>
+
 ---
 
 ## Quick Start
 
-### Requirements
-- Linux with NVIDIA CUDA Toolkit (`sm_89` or your GPU's native SM architecture)
-- CMake, GCC/G++, `nproc`
+### Prerequisites
+- Linux with an NVIDIA GPU + CUDA Toolkit (`86` for RTX 30xx, `89` for RTX 40xx, `120` for RTX 50xx)
+- `cmake`, `gcc`/`g++`, and `nproc`
 - Model + drafter GGUF weights (e.g., Gemma 4 26B-A4B `UD-Q4_K_XL` + `mtp-gemma-4-26B-A4B-it-Q4_0.gguf`)
 
-### 1. Build for Your GPU Architecture
+### 1. Clone & Build
 
 ```bash
 git clone https://github.com/ya5h-P/expert-cache.git
 cd expert-cache
 
+# Replace 89 with your GPU's SM architecture (e.g. 86 for RTX 30xx, 89 for RTX 40xx, 120 for RTX 50xx)
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)" --target llama-server llama-bench llama-cli
 ```
 
-### 2. Launch `llama-server`
+### 2. Start `llama-server`
+
+Copy-paste to run **Gemma 4 26B-A4B + MTP** on an 8 GB GPU (`32k` context):
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build/bin:/opt/cuda/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
@@ -173,17 +162,17 @@ export LLAMA_MOE_CACHE_RO_PREFILL=1
   -ub 1024 -t 10 -tb 10 -np 1 -cram 0 --jinja
 ```
 
-*(Note: `llama-server` defaults to `-lv 3`, so pass `-lv 4` to display `llama_moe_cache` startup and shutdown summary stats including hit rate, uploaded MiB, and skipped CPU splits.)*
+*(Tip: `llama-server` defaults to `-lv 3`. Pass `-lv 4` if you want to see `llama_moe_cache` startup and shutdown summary stats—hit rate, uploaded MiB, and skipped CPU splits.)*
 
 > [!TIP]
 > **Choosing `LLAMA_MOE_CACHE_ROUTE_BIAS` (Gemma 4):**
-> - `0.035` + `LLAMA_MOE_CACHE_ROUTE_BIAS_SKIP_EDGES=1` *(recommended default)*: Highest hit rate + end-to-end balance (`97.35 / 95.11 tok/s` at `pp512`, `86.42 / 91.27 tok/s` at `pp2048`, `90.90%` hit rate, `2,071 MiB` uploaded, `22.58%` CPU splits skipped).
+> - `0.035` + `LLAMA_MOE_CACHE_ROUTE_BIAS_SKIP_EDGES=1` *(recommended default)*: Best overall speed + hit rate (`97.35 / 95.11 tok/s` at `pp512`, `86.42 / 91.27 tok/s` at `pp2048`, `90.90%` hit rate, `2,071 MiB` uploaded, `22.58%` CPU splits skipped).
 > - `0.02`: Strong MTP alignment (`94.36 / 91.90 tok/s` at `pp512`, `85.54%` hit rate, lowest eval PPL on our benchmark corpus; PPL effect is corpus-dependent).
 > - `0`: Exact lossless routing (`65.4%–68.4%` hit rate, **3× less** PCIe traffic than stock).
 > - `0.04`: Maximum hit rate (`91.88%`, **33× less** PCIe traffic); ideal without MTP—with MTP, slight target-vs-drafter drift reduces mean accepted length (`3.18` → `3.02`).
 
 <details>
-<summary><strong>Launch Qwen4 35B-A3B (`serve-qwen4-35b.sh` flags, 32k–256k context)</strong></summary>
+<summary><strong>Launch Qwen4 35B-A3B (<code>serve-qwen4-35b.sh</code> flags, 32k–256k context)</strong></summary>
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build/bin:/opt/cuda/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
@@ -193,6 +182,7 @@ export LLAMA_MOE_CACHE_ROUTE_BIAS=0.02
 export LLAMA_MOE_CACHE_RO_PREFILL=1
 export GGML_CUDA_FA_VEC_MAX_Q=1024
 export LLAMA_EXPERT_PREFETCH=1
+export LLAMA_ROLLING_PREFILL=1
 
 ./build/bin/llama-server \
   -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
@@ -203,7 +193,7 @@ export LLAMA_EXPERT_PREFETCH=1
   -ngl 99 --n-cpu-moe 40 \
   --moe-cache-mib 3700 --moe-cache-cpu-share 0 \
   -c 32768 -fa on -ctk q4_0 -ctv q4_0 \
-  -ub 1024 -t 10 -tb 10 -np 1 -cram 0 --lazy-mode on --jinja
+  -b 8192 -ub 1024 -t 10 -tb 10 -np 1 -cram 0 --lazy-mode on --jinja
 ```
 
 *(For long contexts on 8 GB VRAM with `GGML_CUDA_FA_VEC_MAX_Q=1024`, use `--moe-cache-mib 3450` at `64k`, `3250` with `-ub 512 --spec-draft-n-ubatch 64` at `96k`, `2950` at `128k`, and `1950` with `-ub 256 --spec-draft-n-ubatch 32` at `256k`.)*
@@ -220,13 +210,28 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ---
 
-## Technical Architecture
+## Technical Info
+
+### Key Optimizations
+
+- **TinyLFU-Style Admission Gate & Token-Weighted CRF:** Incoming cache misses are only admitted if their decayed Combined Recency & Frequency (`CRF`) score exceeds the selected eviction victim's score; colder one-hit wonders run on the CPU instead of polluting VRAM or stalling PCIe. During speculative verification (`n_tokens > 1`), an expert's CRF increases by the exact number of tokens in the ubatch that selected it rather than a flat `+1`, keeping core experts protected across MTP verify batches.
+- **Startup Profile Pre-Warming & Tunable Decay:** `LLAMA_MOE_CACHE_PROFILE` pre-loads top-ranked experts from `expert-profile.txt` directly into GPU cache slots and seeds initial CRF scores at startup, lifting cold-start hit rates and cutting initial PCIe uploads by **59%**. `LLAMA_MOE_CACHE_HALF_LIFE` adjusts exponential CRF decay (default `128` tokens; `256` tuned for Gemma 4) at runtime.
+- **Cache-Aware Decode Routing (`LLAMA_MOE_CACHE_ROUTE_BIAS`):** Adds a small configurable bias `δ` to `selection_probs` for GPU-cached experts during decode (`n_tokens <= 8`) right before `top-k` selection, while leaving `probs` (used to weight chosen experts' outputs) completely untouched.
+- **Zero-Overhead Empty CPU Split Skip & In-Place Merge (`should_skip_split`):** When `MOE_CACHE_CPU_SHARE > 0` leaves zero misses for the CPU on a layer (~86.7% of layers on Qwen4, ~22.6% on Gemma 4), `ggml_backend_sched` skips the CPU split altogether, suppresses the preceding GPU→CPU input prefetch, skips the `zero_buf` H2D copy, and switches `build_experts` to `ggml_add_inplace` so `ggml_graph_view` skips the merge `ADD` node cleanly without invalidating CUDA graphs—lifting Qwen4 `CPU_SHARE=0.95` `tg256` decode from **`29.4–38.4` to `46.5–50.2 tok/s`**.
+- **Lighter Sync & Pinned D2H Readback:** Replaces full `cudaStreamSynchronize` during D2H expert-ID readback (`ids_buf` in pinned `CUDA_Host`) with a per-device `ggml_backend_event_t`, and reorders `callback_copy` before fallback `ggml_backend_synchronize(split_backend)` to halve redundant decode synchronizations.
+- **Edge-Layer & Read-Only Prefill Guards:** `LLAMA_MOE_CACHE_ROUTE_BIAS_SKIP_EDGES=1` disables router bias on first/last layers (improving Gemma 4 hit rate to `90.90%` with `22.58%` skipped CPU splits), `LLAMA_MOE_CACHE_RO_PREFILL=1` prevents prefill batches (`> 8` tokens) from evicting decode slots, and `LLAMA_MOE_CACHE_ROUTE_BIAS_MODE=mul`, `LLAMA_MOE_CACHE_ADMIT_RATIO`, and `LLAMA_MOE_CACHE_CPU_MIN_MISS` offer fine-grained admission tuning.
+- **Long-Context Qwen4 VRAM & Prefill Optimizations:** `GGML_CUDA_FA_VEC_MAX_Q=1024` lets Ada's quantized-KV vector FlashAttention kernel handle `q4_0` KV beyond `Q->ne[1] = 2`, cutting `ctx_tgt + ctx_dft` compute buffers at `256k` from `846.3 + 537.5 MiB` → **`346.3 + 49.1 MiB`** (**`~980 MiB` VRAM saved**, doubling `256k` MoE cache to `1,950 MiB`). Additional engine/tokenizer additions cap QSA `kpool` reserve scratch (`LLAMA_QSA_RESERVE_NEW_MAX`, default `512`, always-on), skip NextN/MTP layers (`il >= n_layer`) in `ctx_tgt`'s MoE cache, add `LLAMA_EXPERT_PREFETCH=1` (`madvise(MADV_WILLNEED)` next host expert during `copy_experts` prefill, trimming `pp2048` TTFT ~4.5%), add `LLAMA_MMAP_RANDOM=1` for `mmap` thrash control, and add native `qwen4` pre-tokenizer support.
+- **Native Upstream Synergy:** Small batches (`n_tokens <= 32`) execute hybrid GPU-cached + CPU-miss evaluation concurrently; large prefill batches (`n_tokens >= 32`) offload full `MUL_MAT_ID` to the GPU and copy cached experts **GPU-to-GPU** from `moe_cache`. Built with `-DCMAKE_CUDA_ARCHITECTURES=89` for native `MMVQ`/`MMVF` dispatch and Ada FlashAttention Stream-K + vector quantized-KV kernels, paired with `--spec-draft-n-ubatch 128` to reclaim ~240 MiB of drafter compute VRAM for extra expert slots.
+- **Optional Rolling Layer-Major Prefill (`LLAMA_ROLLING_PREFILL=1`):** Decoupled module ([`llama-rolling-prefill.{h,cpp}`](src/llama-rolling-prefill.h)) that streams each layer's host-mmapped experts once across all ubatches of a `qwen4exp` batch (`-b 8192 -ub 1024`) into a 2-slot double-buffered GPU ring borrowed from `llama_moe_cache` (`borrow_tail_slots()`, or dedicated fallback ring), keeping the residual stream GPU-resident with automatic host fallback and preserving the warm MoE cache profile for decode.
+
+### Architecture
 
 1. **Global Shared-Pool `moe_cache_lru` & Layer Aliasing:** Layers with matching tensor layouts share a single GPU bank (`884` slots across `26` CPU-resident layers at `--moe-cache-mib 2850` on Gemma 4; up to `~2,276` slots across `40` layers at `--moe-cache-mib 3700` on Qwen4), while skipping NextN/MTP layers (`il >= n_layer`) in `ctx_tgt`'s cache. Virtual/physical layer aliasing (`phys_of`, `aliases`, `first_layer_of`) deduplicates VRAM slots and PCIe uploads for looped/weight-tied MoE architectures, with optional loop-weighted CRF scaling (`LLAMA_MOE_CACHE_LOOP_WEIGHT=1`). Classed LRU lists (`n_class = 14`) bucket slots by `floor(log2(CRF))` and evict by `age / 2^class`.
 2. **Admission Gate & CPU Miss Skip:** On a miss not already routed to the CPU share, `plan()` evaluates `ecrf <= vcrf * admit_ratio`. If the incoming expert is colder and a zero-slot is free, admission is rejected and the expert executes on CPU. When a layer has zero CPU misses (`cpu_experts.empty()`), `should_skip_split` skips the CPU split, bypasses GPU→CPU input prefetch and `zero_buf` H2D copy, and runs `ggml_graph_view(..., 1, n_nodes)` past the `ggml_add_inplace` merge node (falling back to an async `zero_buf` copy into `input_cpy` when the consumer is not an in-place `ADD` node 0, still avoiding CPU compute).
 3. **Profile Pre-Warming & Pinned/Event Sync:** `expert-profile.txt` rows (`<layer> <expert> <frequency>`) are sorted per device group by descending frequency and uploaded at startup with normalized initial CRF (`1.0–8.0`). During decode, `copy()` reads selected expert IDs into pinned `CUDA_Host` (`ids_buf`) using a per-device `ggml_backend_event_t`, and `callback_copy` runs before fallback `ggml_backend_synchronize`.
 4. **Cache-Aware Routing Hook:** Each cached layer allocates a small F32 `[n_expert]` vector (`moe_cache.router_bias-<il>`) synced asynchronously when cache slots change. During decode (`n_tokens <= 8`), `llama-graph.cpp` applies additive or multiplicative (`ROUTE_BIAS_MODE=mul`) bias to `selection_probs` before `ggml_argsort_top_k`, optionally skipping edge layers (`ROUTE_BIAS_SKIP_EDGES=1`) while keeping `probs` untouched.
 5. **Quantized-KV & Long-Context Scratch Control:** Setting `GGML_CUDA_FA_VEC_MAX_Q=1024` routes `q4_0` KV queries up to `1024` tokens directly through `fattn-vec` (`cols_per_block=2`) instead of allocating full-context `F16` K/V dequant scratch in `sched_reserve()`, while `LLAMA_QSA_RESERVE_NEW_MAX` caps initial QSA `kpool` reserve buffers and `LLAMA_EXPERT_PREFETCH=1` issues `madvise(MADV_WILLNEED)` on the next layer's host expert tensor during `sched_copy_experts` prefill.
+6. **Optional Rolling Layer-Major Prefill Module (`llama_rolling_prefill`):** When `LLAMA_ROLLING_PREFILL=1` on a multi-ubatch `qwen4exp` prompt (`n_tokens > n_ubatch`), `decode_rolling_qwen4exp` snapshots per-ubatch KV/Recurrent/QSA/PLE state across the memory contexts, backs up borrowed `llama_moe_cache` tail slots via pinned D2H staging (`download_via_staging`), evaluates embed → per-layer across all ubatches with 4-thread parallel host staging + 3-layer `MADV_WILLNEED` lookahead + GPU-resident `res_hc` (auto host fallback under `256 MiB` free headroom) → head, and restores the warm MoE cache slots before returning to decode.
 
 <details>
 <summary><strong>Environment Variables &amp; Tuning Knobs</strong></summary>
@@ -249,6 +254,12 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `LLAMA_ARG_MOE_CACHE_MIB` | `0` | Equivalent to `--moe-cache-mib` (`2850` for Gemma 4 32k; `3700` for Qwen4 32k on 8 GB VRAM) |
 | `LLAMA_ARG_MOE_CACHE_CPU_SHARE` | `0.0` | Equivalent to `--moe-cache-cpu-share` (`0.95` for Gemma 4; `0` or `0.95` for Qwen4) |
 | `LLAMA_ARG_SPEC_DRAFT_N_UBATCH` | `n_ubatch` | Equivalent to `--spec-draft-n-ubatch` (`128` saves ~240 MiB VRAM on Gemma 4 MTP) |
+| `LLAMA_ROLLING_PREFILL` | `0` | Set `1` to enable optional layer-major rolling prefill on multi-ubatch Qwen4 prompts |
+| `LLAMA_ROLLING_GPU_RESIDUAL` | `1` | Keep rolling `res_hc` stream GPU-resident across layers (`0` forces host fallback) |
+| `LLAMA_ROLLING_PREFILL_READERS` | `4` | Worker threads (`1`–`8`) copying host weights into pinned staging buffers |
+| `LLAMA_ROLLING_PREFILL_DONTNEED` | `0` | Set `1` to issue `MADV_DONTNEED` on finished mmapped layers (`0` keeps hot pages cached for decode) |
+| `LLAMA_ROLLING_PREFILL_MIN_TOKENS` | `n_ubatch + 1` | Minimum batch tokens required to engage rolling prefill |
+| `LLAMA_ROLLING_PREFILL_DEBUG` | `0` | Set `1` to log per-stage rolling timings (`snap`, `backup`, `wait`, `alloc`, `compute`, `restore`) |
 
 </details>
 
