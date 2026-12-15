@@ -1335,6 +1335,32 @@ struct llama_moe_cache::impl {
                 stats_cpu_splits_skipped, stats_cpu_splits_total, 100.0*stats_cpu_splits_skipped/stats_cpu_splits_total);
         }
     }
+
+    bool borrow_tail_slots(int32_t n_slots_ring, std::vector<llama_moe_cache::borrow_group> & out) const {
+        out.clear();
+        if (groups.empty() || n_slots_ring <= 0) {
+            return false;
+        }
+        for (const group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            if (g.n_slots < n_slots_ring * g.lru.n_expert || !devices[g.id].buf) {
+                out.clear();
+                return false;
+            }
+            llama_moe_cache::borrow_group bg;
+            bg.backend     = devices[g.id].backend;
+            bg.n_expert    = g.lru.n_expert;
+            bg.slot_base   = g.n_slots - n_slots_ring * g.lru.n_expert;
+            bg.banks       = g.banks;
+            bg.scale_banks = g.scale_banks;
+            bg.scale_rows  = g.scale_rows;
+            bg.layers      = g.layers;
+            out.push_back(std::move(bg));
+        }
+        return !out.empty();
+    }
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
@@ -1460,4 +1486,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
     }
     return res;
+}
+
+bool llama_moe_cache::borrow_tail_slots(int32_t n_slots_ring, std::vector<borrow_group> & out) const {
+    return pimpl->borrow_tail_slots(n_slots_ring, out);
 }

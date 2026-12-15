@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <vector>
@@ -77,6 +78,19 @@ public:
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+
+    // optional bank-borrowing API used by llama_rolling_prefill to reuse the tail slots in-place without extra VRAM
+    struct borrow_group {
+        ggml_backend_t backend = nullptr;
+        int32_t n_expert = 0;
+        int32_t slot_base = 0;
+        std::vector<ggml_tensor *> banks;
+        std::vector<std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_banks;
+        std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
+        std::vector<int32_t> layers;
+    };
+
+    bool borrow_tail_slots(int32_t n_slots_ring, std::vector<borrow_group> & out) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
