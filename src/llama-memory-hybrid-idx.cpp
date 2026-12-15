@@ -592,6 +592,35 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
+void llama_memory_hybrid_idx_context::set_rolling_state(
+        size_t   u_idx,
+        uint32_t attn_n_kv,
+        uint32_t attn_n_kv_rows,
+        uint32_t idx_n_kv,
+        uint32_t idx_n_kv_rows,
+        const llama_memory_recurrent_context::rolling_state & recr_st) {
+    if (!rolling_saved_idx) {
+        rolling_saved_cur = i_cur;
+        rolling_saved_idx = true;
+    }
+    i_cur = u_idx;
+    llama_memory_hybrid_context::set_rolling_state(u_idx, attn_n_kv, attn_n_kv_rows, recr_st);
+    if (ctx_idx) {
+        static_cast<llama_kv_cache_context *>(ctx_idx.get())->set_rolling_state(u_idx, idx_n_kv, idx_n_kv_rows);
+    }
+}
+
+void llama_memory_hybrid_idx_context::clear_rolling_state() {
+    if (rolling_saved_idx) {
+        i_cur             = rolling_saved_cur;
+        rolling_saved_idx = false;
+    }
+    llama_memory_hybrid_context::clear_rolling_state();
+    if (ctx_idx) {
+        static_cast<llama_kv_cache_context *>(ctx_idx.get())->clear_rolling_state();
+    }
+}
+
 llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
     // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
     const int64_t n_tok = k->ne[0] - n_embd;

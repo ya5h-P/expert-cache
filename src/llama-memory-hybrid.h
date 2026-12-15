@@ -128,9 +128,19 @@ public:
     const llama_kv_cache_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    void set_rolling_state(
+            size_t   u_idx,
+            uint32_t attn_n_kv,
+            uint32_t attn_n_kv_rows,
+            const llama_memory_recurrent_context::rolling_state & recr_st);
+    void clear_rolling_state();
+
 private:
     // the index of the next ubatch to process
     size_t i_next = 0;
+
+    bool   rolling_saved      = false;
+    size_t rolling_saved_next = 0;
 
     std::vector<llama_ubatch> ubatches;
 

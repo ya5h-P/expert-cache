@@ -3191,6 +3191,28 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+void llama_kv_cache_context::set_rolling_state(size_t u_idx, uint32_t n_kv_val, uint32_t n_kv_rows_val) {
+    GGML_ASSERT(u_idx < ubatches.size());
+    if (!rolling_saved) {
+        rolling_saved_i_cur  = i_cur;
+        rolling_saved_n_kv   = n_kv;
+        rolling_saved_n_rows = n_kv_rows;
+        rolling_saved        = true;
+    }
+    i_cur     = u_idx;
+    n_kv      = (int32_t) n_kv_val;
+    n_kv_rows = n_kv_rows_val;
+}
+
+void llama_kv_cache_context::clear_rolling_state() {
+    if (rolling_saved) {
+        i_cur         = rolling_saved_i_cur;
+        n_kv          = rolling_saved_n_kv;
+        n_kv_rows     = rolling_saved_n_rows;
+        rolling_saved = false;
+    }
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }

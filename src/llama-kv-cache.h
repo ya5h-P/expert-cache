@@ -470,6 +470,10 @@ public:
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // rolling layer-major prefill state override
+    void set_rolling_state(size_t u_idx, uint32_t n_kv_val, uint32_t n_kv_rows_val);
+    void clear_rolling_state();
+
 private:
     llama_memory_status status;
 
@@ -505,4 +509,9 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    bool     rolling_saved        = false;
+    size_t   rolling_saved_i_cur  = 0;
+    int32_t  rolling_saved_n_kv   = 0;
+    uint32_t rolling_saved_n_rows = 0;
 };

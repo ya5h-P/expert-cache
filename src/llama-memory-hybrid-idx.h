@@ -200,6 +200,15 @@ public:
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
+    void set_rolling_state(
+            size_t   u_idx,
+            uint32_t attn_n_kv,
+            uint32_t attn_n_kv_rows,
+            uint32_t idx_n_kv,
+            uint32_t idx_n_kv_rows,
+            const llama_memory_recurrent_context::rolling_state & recr_st);
+    void clear_rolling_state();
+
 private:
     llama_memory_hybrid_idx * mem = nullptr;
 
@@ -216,6 +225,9 @@ private:
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
+
+    bool   rolling_saved_idx = false;
+    size_t rolling_saved_cur = 0;
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;

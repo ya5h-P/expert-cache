@@ -2,6 +2,7 @@
 
 #include "llama-model.h"
 #include "llama-graph.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-model-loader.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
@@ -3138,14 +3139,74 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct qwen4exp_rolling_ubatch_snapshot {
+    llama_ubatch ubatch;
+    int32_t      n_outputs      = 0;
+    uint32_t     attn_n_kv      = 0;
+    uint32_t     attn_n_kv_rows = 0;
+    uint32_t     idx_n_kv       = 0;
+    uint32_t     idx_n_kv_rows  = 0;
+    llama_memory_recurrent_context::rolling_state recr_st;
+
+    bool     has_rep       = false;
+    int64_t  rs_n_conv     = 0;
+    int64_t  rs_n_pend     = 0;
+    bool     has_kpool     = false;
+    uint32_t n_kpool       = 0;
+    uint32_t n_kpool_new   = 0;
+    uint32_t n_kpool_sel   = 0;
+    bool     has_attn_mask = false;
+
+    std::vector<uint8_t> attn_k_idxs;
+    std::vector<uint8_t> attn_v_idxs;
+    std::vector<uint8_t> attn_kq_mask_raw;
+    std::vector<uint8_t> attn_kq_mask_rows;
+
+    std::vector<uint8_t> rs_s_copy;
+    std::vector<uint8_t> rs_rep_n;
+    std::vector<uint8_t> rs_rep_cols;
+
+    std::vector<uint8_t> kpool_k_idxs;
+    std::vector<uint8_t> kpool_pool_cells;
+    std::vector<uint8_t> kpool_pool_idxs;
+    std::vector<uint8_t> kpool_pool_mask;
+    std::vector<uint8_t> kpool_tail_idxs;
+    std::vector<uint8_t> kpool_new_pool_idxs;
+    std::vector<uint8_t> kpool_new_pool_rep;
+    std::vector<uint8_t> kpool_new_pool_pos;
+
+    std::vector<uint8_t> ple_rows;
+};
+
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+    class llm_graph_input_kpool_snapshot;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+
+    void capture_rolling_snapshot(
+            const llm_graph_params & params,
+            qwen4exp_rolling_ubatch_snapshot & snap) const;
+
+    ggml_cgraph * build_rolling_embed(
+            const llm_graph_params & params,
+            ggml_tensor * dev_res_hc_slice = nullptr) const;
+
+    ggml_cgraph * build_rolling_layer(
+            const llm_graph_params & params,
+            int il,
+            const qwen4exp_rolling_ubatch_snapshot & snap,
+            const float * host_res_hc,
+            ggml_tensor * dev_res_hc_slice = nullptr) const;
+
+    ggml_cgraph * build_rolling_head(
+            const llm_graph_params & params,
+            const float * host_res_hc,
+            ggml_tensor * dev_res_hc_slice = nullptr) const;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

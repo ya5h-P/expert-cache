@@ -7,9 +7,12 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-rolling-prefill.h"
+#include "models/models.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -2156,6 +2159,340 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+int llama_context::decode_rolling_qwen4exp(
+        llama_memory_hybrid_idx_context * mctx_hyb,
+        uint32_t n_tokens_all,
+        uint32_t n_outputs_all,
+        bool write_h_nextn) {
+    const auto * qwen4exp_model = dynamic_cast<const llama_model_qwen4exp *>(&model);
+    GGML_ASSERT(qwen4exp_model != nullptr);
+
+    const int64_t t_start_us = ggml_time_us();
+    const bool debug = []() {
+        const char * e = std::getenv("LLAMA_ROLLING_PREFILL_DEBUG");
+        return e != nullptr && e[0] == '1';
+    }();
+
+    std::vector<qwen4exp_rolling_ubatch_snapshot> snaps;
+    llama_pos pos_min[LLAMA_MAX_SEQ];
+    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        pos_min[s] = std::numeric_limits<llama_pos>::max();
+    }
+
+    do {
+        if (!mctx_hyb->apply()) {
+            LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+            return -3;
+        }
+        const auto & ubatch = mctx_hyb->get_ubatch();
+
+        int32_t n_outputs_new = 0;
+        if (n_outputs_all == n_tokens_all) {
+            n_outputs_new = ubatch.n_tokens;
+        } else {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                n_outputs_new += (int32_t) (ubatch.output[i] != 0);
+            }
+        }
+        n_outputs = n_outputs_new;
+
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const auto seq_id = ubatch.seq_id[i][0];
+            pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+        }
+
+        qwen4exp_rolling_ubatch_snapshot snap;
+        const auto gparams = graph_params(nullptr, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DEFAULT);
+        qwen4exp_model->capture_rolling_snapshot(gparams, snap);
+        snaps.push_back(std::move(snap));
+    } while (mctx_hyb->next());
+
+    const int     n_layer = model.hparams.n_layer();
+    const int64_t n_embd  = model.hparams.n_embd;
+    const int64_t hc      = model.hparams.dsv4_hc_mult;
+    const int64_t n_vocab = model.vocab.n_tokens();
+    const bool has_samplers = !sampling.samplers.empty();
+
+    ggml_backend_t compute_backend = rolling_prefill->get_primary_backend();
+
+    // Keep res_hc resident in GPU VRAM when headroom allows (eliminates per-layer H2D/D2H + sync stalls)
+    ggml_context_ptr ctx_dev_res_hc;
+    ggml_backend_buffer_ptr buf_dev_res_hc;
+    std::vector<ggml_tensor *> dev_res_hc_slices(snaps.size(), nullptr);
+    bool use_gpu_res = false;
+    {
+        const char * gr_env = std::getenv("LLAMA_ROLLING_GPU_RESIDUAL");
+        const bool want_gpu_res = (gr_env == nullptr || gr_env[0] != '0');
+        if (want_gpu_res && compute_backend != nullptr) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+            size_t free_vram = 0, total_vram = 0;
+            ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+            const size_t res_hc_bytes = (size_t) n_tokens_all * n_embd * hc * sizeof(float);
+            if (free_vram >= res_hc_bytes + 256ull * 1024 * 1024) {
+                ggml_init_params p = { (1 + snaps.size()) * ggml_tensor_overhead(), nullptr, true };
+                ctx_dev_res_hc.reset(ggml_init(p));
+                ggml_tensor * base = ggml_new_tensor_3d(ctx_dev_res_hc.get(), GGML_TYPE_F32, n_embd, hc, n_tokens_all);
+                ggml_set_name(base, "rolling_res_hc_dev");
+                buf_dev_res_hc.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                        ctx_dev_res_hc.get(), ggml_backend_dev_buffer_type(dev)));
+                if (buf_dev_res_hc) {
+                    int64_t tok_off = 0;
+                    for (size_t u = 0; u < snaps.size(); ++u) {
+                        const int64_t nt = snaps[u].ubatch.n_tokens;
+                        dev_res_hc_slices[u] = ggml_view_3d(ctx_dev_res_hc.get(), base,
+                                n_embd, hc, nt, base->nb[1], base->nb[2], (size_t) tok_off * base->nb[2]);
+                        tok_off += nt;
+                    }
+                    use_gpu_res = true;
+                } else {
+                    ctx_dev_res_hc.reset();
+                }
+            }
+        }
+    }
+
+    std::vector<std::vector<float>> host_res_hc;
+    if (!use_gpu_res) {
+        host_res_hc.resize(snaps.size());
+        for (size_t u = 0; u < snaps.size(); ++u) {
+            host_res_hc[u].resize((size_t) snaps[u].ubatch.n_tokens * n_embd * hc);
+        }
+    }
+
+    struct rolling_guard {
+        llama_rolling_prefill * rp;
+        llama_memory_hybrid_idx_context * mctx;
+        ggml_backend_t cb;
+        llm_graph_result ** active;
+        ~rolling_guard() {
+            rp->set_active_slot(-1);
+            rp->end(cb);
+            mctx->clear_rolling_state();
+            *active = nullptr;
+        }
+    } guard { rolling_prefill.get(), mctx_hyb, compute_backend, &gf_res_prev_active };
+
+    auto rollback_and_fail = [&](ggml_status status) -> int {
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                continue;
+            }
+            LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+            memory->seq_rm(s, pos_min[s], -1);
+        }
+        switch (status) {
+            case GGML_STATUS_ABORTED:      return  2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            case GGML_STATUS_FAILED:       return -3;
+            case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+        }
+        return -3;
+    };
+
+    int64_t t_wait_us    = 0;
+    int64_t t_alloc_us   = 0;
+    int64_t t_compute_us = 0;
+
+    auto * res = get_gf_res_prev();
+    auto run_stage = [&](const llama_ubatch & ubatch, ggml_cgraph * gf, ggml_status & status, bool track_layers) -> bool {
+        if (!gf) {
+            status = GGML_STATUS_FAILED;
+            return false;
+        }
+        const int64_t t0 = track_layers ? ggml_time_us() : 0;
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            status = GGML_STATUS_ALLOC_FAILED;
+            return false;
+        }
+        res->set_inputs(&ubatch);
+        const int64_t t1 = track_layers ? ggml_time_us() : 0;
+        status = graph_compute(gf, ubatch.n_tokens > 1);
+        const int64_t t2 = track_layers ? ggml_time_us() : 0;
+        if (track_layers) {
+            t_alloc_us   += (t1 - t0);
+            t_compute_us += (t2 - t1);
+        }
+        return status == GGML_STATUS_SUCCESS;
+    };
+
+    const int64_t t_begin_us = ggml_time_us();
+    rolling_prefill->begin();
+    rolling_prefill->set_active_slot(-1);
+
+    const int64_t t_embed_start_us = ggml_time_us();
+
+    // Stage 0: embed + HC init for all ubatches (overlaps with layer 0/1 upload)
+    for (size_t u = 0; u < snaps.size(); ++u) {
+        const auto & snap = snaps[u];
+        gf_res_prev_active = nullptr;
+        res->reset();
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        n_outputs = snap.n_outputs;
+        const auto gparams = graph_params(res, snap.ubatch, mctx_hyb, LLM_GRAPH_TYPE_DEFAULT);
+        ggml_cgraph * gf = qwen4exp_model->build_rolling_embed(gparams, dev_res_hc_slices[u]);
+        ggml_status status;
+        if (!run_stage(snap.ubatch, gf, status, false)) {
+            return rollback_and_fail(status);
+        }
+        if (!use_gpu_res) {
+            ggml_tensor * t_out = res->get_embd();
+            GGML_ASSERT(t_out != nullptr && ggml_is_contiguous(t_out));
+            ggml_backend_t backend_out = ggml_backend_sched_get_tensor_backend(sched.get(), t_out);
+            GGML_ASSERT(backend_out != nullptr);
+            ggml_backend_tensor_get_async(backend_out, t_out, host_res_hc[u].data(), 0, host_res_hc[u].size() * sizeof(float));
+            ggml_backend_synchronize(backend_out);
+        }
+    }
+
+    const int64_t t_layers_start_us = ggml_time_us();
+
+    // Stage 1: layer-major execution across all ubatches
+    for (int il = 0; il < n_layer; ++il) {
+        const int64_t tw0 = ggml_time_us();
+        rolling_prefill->wait_layer(compute_backend, il);
+        t_wait_us += (ggml_time_us() - tw0);
+        rolling_prefill->set_active_slot(rolling_prefill->get_slot_for_layer(il));
+
+        for (size_t u = 0; u < snaps.size(); ++u) {
+            const auto & snap = snaps[u];
+            mctx_hyb->set_rolling_state(u, snap.attn_n_kv, snap.attn_n_kv_rows, snap.idx_n_kv, snap.idx_n_kv_rows, snap.recr_st);
+
+            gf_res_prev_active = nullptr;
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            n_outputs = snap.n_outputs;
+            const auto gparams = graph_params(res, snap.ubatch, mctx_hyb, LLM_GRAPH_TYPE_DEFAULT);
+            const float * host_ptr = use_gpu_res ? nullptr : host_res_hc[u].data();
+            ggml_cgraph * gf = qwen4exp_model->build_rolling_layer(gparams, il, snap, host_ptr, dev_res_hc_slices[u]);
+            ggml_status status;
+            if (!run_stage(snap.ubatch, gf, status, true)) {
+                return rollback_and_fail(status);
+            }
+            if (!use_gpu_res) {
+                ggml_tensor * t_out = res->get_embd();
+                GGML_ASSERT(t_out != nullptr && ggml_is_contiguous(t_out));
+                ggml_backend_t backend_out = ggml_backend_sched_get_tensor_backend(sched.get(), t_out);
+                GGML_ASSERT(backend_out != nullptr);
+                ggml_backend_tensor_get_async(backend_out, t_out, host_res_hc[u].data(), 0, host_res_hc[u].size() * sizeof(float));
+                ggml_backend_synchronize(backend_out);
+            }
+        }
+
+        rolling_prefill->release_layer(compute_backend, il);
+    }
+
+    const int64_t t_head_start_us = ggml_time_us();
+
+    // Stage 2: head (t_h_nextn, LM head, sampling) + output extraction
+    rolling_prefill->set_active_slot(-1);
+    int64_t n_outputs_prev = 0;
+    int64_t n_tokens_prev  = 0;
+
+    for (size_t u = 0; u < snaps.size(); ++u) {
+        const auto & snap = snaps[u];
+        const auto & ubatch = snap.ubatch;
+        n_outputs = snap.n_outputs;
+
+        const bool need_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+        if (n_outputs == 0 && !need_nextn) {
+            n_tokens_prev += ubatch.n_tokens;
+            continue;
+        }
+
+        mctx_hyb->set_rolling_state(u, snap.attn_n_kv, snap.attn_n_kv_rows, snap.idx_n_kv, snap.idx_n_kv_rows, snap.recr_st);
+
+        gf_res_prev_active = nullptr;
+        res->reset();
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        const auto gparams = graph_params(res, ubatch, mctx_hyb, LLM_GRAPH_TYPE_DEFAULT);
+        const float * host_ptr = use_gpu_res ? nullptr : host_res_hc[u].data();
+        ggml_cgraph * gf = qwen4exp_model->build_rolling_head(gparams, host_ptr, dev_res_hc_slices[u]);
+        ggml_status status;
+        if (!run_stage(ubatch, gf, status, false)) {
+            return rollback_and_fail(status);
+        }
+
+        auto * t_logits  = res->get_logits();
+        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+
+        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            GGML_ASSERT(backend_res != nullptr);
+            GGML_ASSERT(logits.data != nullptr);
+
+            float * logits_out = logits.data + n_outputs_prev * n_vocab;
+            GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs) * n_vocab <= (int64_t) logits.size);
+            ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs * n_vocab * sizeof(float));
+        }
+
+        bool extract_all_idxs = false;
+        {
+            const bool masked    = cparams.embeddings_nextn_masked;
+            const int64_t n_rows = masked ? n_outputs      : (int64_t) ubatch.n_tokens;
+            const int64_t offset = masked ? n_outputs_prev : n_tokens_prev;
+
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                GGML_ASSERT(backend_h != nullptr);
+
+                const uint32_t n_embd_out = model.hparams.n_embd_out();
+                float * embd_nextn_out = embd_nextn.data + offset * n_embd_out;
+
+                GGML_ASSERT((offset + n_rows) * n_embd_out <= (int64_t) embd_nextn.size);
+                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows * n_embd_out * sizeof(float));
+                extract_all_idxs = extract_all_idxs || !masked;
+            }
+        }
+
+        if (extract_all_idxs) {
+            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+            GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+            const auto & batch_idxs = ubatch.data->batch_idxs;
+            embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+        }
+
+        if (has_samplers) {
+            const auto stride = n_vocab;
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+        }
+
+        n_outputs_prev += n_outputs;
+        n_tokens_prev  += ubatch.n_tokens;
+    }
+
+    const int64_t t_restore_start_us = ggml_time_us();
+    rolling_prefill->set_active_slot(-1);
+    rolling_prefill->end(compute_backend);
+    mctx_hyb->clear_rolling_state();
+    gf_res_prev_active = nullptr;
+
+    if (debug) {
+        const int64_t t_end_us = ggml_time_us();
+        LLAMA_LOG_INFO("%s: n_tokens=%u ubatches=%zu gpu_res=%d snap=%.1fms backup=%.1fms embed=%.1fms layers=%.1fms (wait=%.1fms alloc=%.1fms compute=%.1fms) head=%.1fms restore=%.1fms total=%.1fms (%.1f tok/s)\n",
+                __func__, n_tokens_all, snaps.size(), use_gpu_res ? 1 : 0,
+                (t_begin_us - t_start_us) / 1000.0,
+                (t_embed_start_us - t_begin_us) / 1000.0,
+                (t_layers_start_us - t_embed_start_us) / 1000.0,
+                (t_head_start_us - t_layers_start_us) / 1000.0,
+                t_wait_us / 1000.0,
+                t_alloc_us / 1000.0,
+                t_compute_us / 1000.0,
+                (t_restore_start_us - t_head_start_us) / 1000.0,
+                (t_end_us - t_restore_start_us) / 1000.0,
+                (t_end_us - t_start_us) / 1000.0,
+                n_tokens_all * 1e6 / std::max<int64_t>(1, t_end_us - t_start_us));
+    }
+
+    return 0;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2375,7 +2712,51 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    do {
+    auto should_use_rolling_prefill = [&]() -> llama_memory_hybrid_idx_context * {
+        const char * env = std::getenv("LLAMA_ROLLING_PREFILL");
+        if (env == nullptr || env[0] != '1') {
+            return nullptr;
+        }
+        uint32_t min_tokens = cparams.n_ubatch + 1;
+        if (const char * min_env = std::getenv("LLAMA_ROLLING_PREFILL_MIN_TOKENS"); min_env && min_env[0] != '\0') {
+            const long v = std::strtol(min_env, nullptr, 10);
+            if (v > 0) {
+                min_tokens = (uint32_t) v;
+            }
+        }
+        if (n_tokens_all < min_tokens) {
+            return nullptr;
+        }
+        if (model.arch != LLM_ARCH_QWEN4EXP || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+            return nullptr;
+        }
+        const bool has_layer_inp_extract = std::any_of(
+                cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
+        if (cparams.pooling_type != LLAMA_POOLING_TYPE_NONE ||
+                has_embd_row || has_state_row ||
+                has_layer_inp_extract || cparams.embeddings ||
+                (loras && !loras->empty())) {
+            return nullptr;
+        }
+        auto * mctx_hyb = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx.get());
+        if (!mctx_hyb) {
+            return nullptr;
+        }
+        if (!rolling_prefill) {
+            rolling_prefill = std::make_unique<llama_rolling_prefill>(model, backend_ptrs, backend_buft, moe_cache.get());
+        }
+        if (!rolling_prefill->is_available()) {
+            return nullptr;
+        }
+        return mctx_hyb;
+    };
+
+    if (auto * mctx_hyb = should_use_rolling_prefill()) {
+        const int rc = decode_rolling_qwen4exp(mctx_hyb, n_tokens_all, n_outputs_all, write_h_nextn);
+        if (rc != 0) {
+            return rc;
+        }
+    } else do {
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -3127,6 +3508,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.rolling_prefill =*/ rolling_prefill.get(),
     };
 }
 

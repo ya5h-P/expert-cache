@@ -1450,18 +1450,30 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_n_rs() const {
+    if (rolling_active) {
+        return rolling_st.n_rs;
+    }
     return is_full ? mem->size : mem->n;
 }
 
 uint32_t llama_memory_recurrent_context::get_head() const {
+    if (rolling_active) {
+        return rolling_st.head;
+    }
     return is_full ? 0 : mem->head;
 }
 
 int32_t llama_memory_recurrent_context::get_rs_z() const {
+    if (rolling_active) {
+        return rolling_st.rs_z;
+    }
     return is_full ? 0 : mem->rs_z;
 }
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
+    if (rolling_active) {
+        return rolling_st.rs_in_place;
+    }
     // rollback snapshots, zeroed states and extra states go through the gather
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
@@ -1475,6 +1487,32 @@ bool llama_memory_recurrent_context::get_rs_in_place() const {
     }
 
     return true;
+}
+
+llama_memory_recurrent_context::rolling_state llama_memory_recurrent_context::capture_rolling_state() const {
+    return {
+        /*.head        =*/ get_head(),
+        /*.n_rs        =*/ get_n_rs(),
+        /*.rs_z        =*/ get_rs_z(),
+        /*.rs_in_place =*/ get_rs_in_place(),
+    };
+}
+
+void llama_memory_recurrent_context::set_rolling_state(size_t u_idx, const rolling_state & st) {
+    GGML_ASSERT(u_idx < ubatches.size());
+    if (!rolling_active) {
+        rolling_saved_next = i_next;
+        rolling_active     = true;
+    }
+    i_next     = u_idx;
+    rolling_st = st;
+}
+
+void llama_memory_recurrent_context::clear_rolling_state() {
+    if (rolling_active) {
+        i_next         = rolling_saved_next;
+        rolling_active = false;
+    }
 }
 
 uint32_t llama_memory_recurrent_context::get_size() const {

@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_rolling_prefill;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -921,6 +922,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    const llama_rolling_prefill * rolling_prefill = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1168,6 +1171,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_rolling_prefill  * rolling_prefill;
 
     const llama_hadamard * hdmd;
 
