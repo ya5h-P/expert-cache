@@ -81,8 +81,21 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+// The f16 copies of a quantized K/V hold the whole KV cache (hundreds of MB at long contexts).
+// A context whose FLASH_ATTN_EXT ops have the borrow flag (an MTP drafter) does not reserve them in its
+// own compute buffer: it uses the compute buffer last lent by another context on the device (its target,
+// idle while the drafter runs), or a fallback buffer if nothing large enough was lent.
+// GGML_CUDA_FA_SHARED_F16=0 restores the per-graph allocation everywhere.
+bool   ggml_cuda_fattn_borrow_f16(const ggml_tensor * dst);
+// the MMA kernel reads q8_0 K/V directly (D == 512, small batches or GGML_CUDA_FA_Q8 >= 2), no f16 conversion needed
+bool   ggml_cuda_fattn_mma_kv_q8(const ggml_tensor * dst);
+void   ggml_cuda_fattn_shared_f16_reserve(int device, size_t size);
+void * ggml_cuda_fattn_shared_f16_get(int device, size_t size, cudaStream_t stream);
+void   ggml_cuda_fattn_shared_f16_lend(int device, const ggml_tensor * dst, cudaStream_t stream);
+
+// shared: return offsets into borrowed scratch memory instead of addresses after dst
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
-        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
+        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V, const bool shared = false) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_tensor * K = dst->src[1];
@@ -94,7 +107,8 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
-    data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+    // shared: offsets start at 128 so that 0 still means "no copy needed"
+    data.end = shared ? 128 : (uintptr_t) dst->data + ggml_nbytes(dst);
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
@@ -928,6 +942,84 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        constexpr int h2_per_chunk = 16 / sizeof(half2);
+        const int chunks_per_row = D2 / h2_per_chunk;
+
+        static_assert(warp_size == 32, "bad warp_size");
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        const half2 neg_bias = make_half2(-1152.0f, -1152.0f);
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps) {
+            const int i = i0 + threadIdx.y;
+            if (i0 + nwarps > I && i >= I) {
+                break;
+            }
+
+            int64_t i_KV;
+            bool    valid;
+            if constexpr (use_sparse) {
+                const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                i_KV  = index >= 0 ? index : 0;
+                valid = index >= 0;
+            } else if (!oob_check || i < i_sup) {
+                if constexpr (KV_indirection) {
+                    // K/V rows given per mask column, negative rows are padding
+                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                } else {
+                    i_KV = k_VKQ_0 + i;
+                }
+                valid = true;
+            } else {
+                i_KV  = 0;
+                valid = false;
+            }
+            const block_q8_0 * row = KV + i_KV * stride_KV;
+
+            for (int k0 = 0; k0 < chunks_per_row; k0 += warp_size) {
+                const int k = k0 + threadIdx.x;
+                if (k0 + warp_size > chunks_per_row && k >= chunks_per_row) {
+                    break;
+                }
+
+                alignas(16) half2 vals[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+                if (valid) {
+                    // q8_0 K/V: dequantize 8 int8 values per chunk via bit-level int8->half2 conversion
+                    const block_q8_0 * b = row + k / 4;
+                    const half2 d = __half2half2(b->d);
+                    const uint16_t * qs16 = (const uint16_t *) (b->qs + 8 * (k % 4));
+#pragma unroll
+                    for (int l = 0; l < 2; ++l) {
+                        const uint32_t q4 = ((uint32_t) qs16[2*l]) | (((uint32_t) qs16[2*l + 1]) << 16);
+                        const uint32_t u  = q4 ^ 0x80808080u;
+                        const uint32_t u0 = __byte_perm(u, 0x64646464u, 0x4140u);
+                        const uint32_t u1 = __byte_perm(u, 0x64646464u, 0x4342u);
+                        half2 h0, h1;
+                        memcpy(&h0, &u0, sizeof(h0));
+                        memcpy(&h1, &u1, sizeof(h1));
+                        vals[2*l + 0] = __hmul2(__hadd2(h0, neg_bias), d);
+                        vals[2*l + 1] = __hmul2(__hadd2(h1, neg_bias), d);
+                    }
+                }
+
+                half2 * dst;
+                if constexpr (use_swizzle) {
+                    dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i * stride_tile + k * h2_per_chunk, i);
+                } else {
+                    dst = tile_KV + i * stride_tile + k * h2_per_chunk;
+                }
+                ggml_cuda_memcpy_1<16>(dst, vals);
+            }
+        }
+    }
+};
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -941,6 +1033,8 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
     } else {
         static_assert(type == -1, "bad type");
     }
@@ -1349,8 +1443,18 @@ void launch_fattn(
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
 
-    const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
+    const bool f16_borrow = ggml_cuda_fattn_borrow_f16(KQV);
+    ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V, f16_borrow);
+    if (f16_borrow) {
+        if (f16_extra.end > 128) {
+            const uintptr_t base = (uintptr_t) ggml_cuda_fattn_shared_f16_get(id, f16_extra.end, main_stream);
+            f16_extra.K = f16_extra.K ? base + f16_extra.K : 0;
+            f16_extra.V = f16_extra.V ? base + f16_extra.V : 0;
+        }
+    } else {
+        ggml_cuda_fattn_shared_f16_lend(id, KQV, main_stream);
+    }
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);

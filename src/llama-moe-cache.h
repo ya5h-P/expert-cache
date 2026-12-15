@@ -91,6 +91,7 @@ public:
     };
 
     bool borrow_tail_slots(int32_t n_slots_ring, std::vector<borrow_group> & out) const;
+    bool consume_tail_dirty(int32_t slot_base);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

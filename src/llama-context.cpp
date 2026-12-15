@@ -2386,6 +2386,7 @@ int llama_context::decode_rolling_qwen4exp(
     const int64_t t_head_start_us = ggml_time_us();
 
     // Stage 2: head (t_h_nextn, LM head, sampling) + output extraction
+    rolling_prefill->start_restore(compute_backend);
     rolling_prefill->set_active_slot(-1);
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
@@ -2619,10 +2620,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
+    uint32_t n_ubatch_eff = cparams.n_ubatch;
+    if (moe_cache != nullptr && !embd_all && cparams.causal_attn) {
+        uint32_t subbatch_max = 64;
+        if (const char * env = std::getenv("LLAMA_MOE_CACHE_SUBBATCH_MAX"); env && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            subbatch_max = v > 0 ? (uint32_t) v : 0;
+        }
+        if (subbatch_max > 8 && n_tokens_all > 8 && n_tokens_all <= subbatch_max) {
+            n_ubatch_eff = std::min<uint32_t>(cparams.n_ubatch, 8);
+        }
+    }
+
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -2717,7 +2730,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (env == nullptr || env[0] != '1') {
             return nullptr;
         }
-        uint32_t min_tokens = cparams.n_ubatch + 1;
+        uint32_t min_tokens = std::min<uint32_t>(cparams.n_ubatch, 256);
         if (const char * min_env = std::getenv("LLAMA_ROLLING_PREFILL_MIN_TOKENS"); min_env && min_env[0] != '\0') {
             const long v = std::strtol(min_env, nullptr, 10);
             if (v > 0) {

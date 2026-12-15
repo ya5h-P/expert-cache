@@ -118,10 +118,14 @@ struct llama_rolling_prefill::impl {
         int32_t slot = 0;
         int32_t il = -1;
         bool wait_done = false;
+        bool is_restore = false;
     };
 
     llama_moe_cache * moe_cache = nullptr;
     bool borrowed = false;
+    bool keep_backup = true;
+    bool backup_valid = false;
+    bool restore_started = false;
 
     std::vector<device_ctx> devices;
     std::unordered_map<ggml_backend_t, int32_t> dev_idx_of_backend;
@@ -485,6 +489,9 @@ struct llama_rolling_prefill::impl {
         if (const char * dn_env = std::getenv("LLAMA_ROLLING_PREFILL_DONTNEED"); dn_env && dn_env[0] != '\0') {
             use_dontneed = (dn_env[0] != '0');
         }
+        if (const char * kb_env = std::getenv("LLAMA_ROLLING_KEEP_BACKUP"); kb_env && kb_env[0] == '0') {
+            keep_backup = false;
+        }
 
         if (!streamed_layers.empty()) {
             size_t ring_bytes = 0;
@@ -745,6 +752,38 @@ struct llama_rolling_prefill::impl {
 
             const int32_t il   = task.il;
             const int32_t slot = task.slot;
+            if (task.is_restore) {
+                if (borrowed) {
+                    for (group_ctx & g : groups) {
+                        device_ctx & d = devices[g.id];
+                        if (d.copy_initialized && d.slot_done[0]) {
+                            ggml_backend_event_wait(d.copy_backend.get(), d.slot_done[0].get());
+                        }
+                        for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                            const size_t expert_size = g.banks[ip]->nb[2];
+                            if (!g.backup_banks[ip].empty()) {
+                                upload_via_staging(d, g.banks[ip], (size_t) g.slot_base * expert_size,
+                                        g.backup_banks[ip].data(), g.backup_banks[ip].size());
+                            }
+                            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                                if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                                    if (!g.backup_scales[ip][k].empty()) {
+                                        const int64_t rows = g.scale_rows[ip][k];
+                                        upload_via_staging(d, scale_bank, (size_t) g.slot_base * rows * sizeof(float),
+                                                g.backup_scales[ip][k].data(), g.backup_scales[ip][k].size());
+                                    }
+                                }
+                            }
+                        }
+                        if (d.copy_initialized && d.copy_backend) {
+                            ggml_backend_synchronize(d.copy_backend.get());
+                            d.chunk_in_flight[0] = false;
+                            d.chunk_in_flight[1] = false;
+                        }
+                    }
+                }
+                continue;
+            }
             const layer_ctx & l = layers[layers[il].phys_il];
             const group_ctx & g = groups[l.ig];
             device_ctx & d = devices[g.id];
@@ -801,6 +840,14 @@ struct llama_rolling_prefill::impl {
         if (!borrowed) {
             return;
         }
+        const int32_t base0 = groups.empty() ? -1 : groups[0].slot_base;
+        const bool dirty = moe_cache == nullptr || moe_cache->consume_tail_dirty(base0);
+        if (keep_backup && backup_valid && !dirty) {
+            for (const group_ctx & g : groups) {
+                ggml_backend_synchronize(devices[g.id].backend);
+            }
+            return;
+        }
         for (group_ctx & g : groups) {
             device_ctx & d = devices[g.id];
             ggml_backend_synchronize(d.backend);
@@ -824,6 +871,7 @@ struct llama_rolling_prefill::impl {
                 }
             }
         }
+        backup_valid = true;
     }
 
     void begin() {
@@ -837,6 +885,7 @@ struct llama_rolling_prefill::impl {
         slot_layer = { -1, -1 };
         queue.clear();
         stop_worker_flag = false;
+        restore_started = false;
         active_slot = -1;
         rolling_active = true;
 
@@ -889,9 +938,34 @@ struct llama_rolling_prefill::impl {
         cv.notify_all();
     }
 
+    void start_restore(ggml_backend_t compute_backend) {
+        if (!rolling_active || restore_started) {
+            return;
+        }
+        restore_started = true;
+        active_slot = -1;
+        if (!borrowed) {
+            return;
+        }
+        for (device_ctx & d : devices) {
+            if (d.copy_initialized && d.slot_done[0]) {
+                ggml_backend_t cb = compute_backend ? compute_backend : d.backend;
+                ggml_backend_event_record(d.slot_done[0].get(), cb);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            queue.push_back({ 0, -1, false, true });
+        }
+        cv.notify_all();
+    }
+
     void end(ggml_backend_t compute_backend) {
         if (!rolling_active) {
             return;
+        }
+        if (!restore_started) {
+            start_restore(compute_backend);
         }
         active_slot = -1;
         stop_worker();
@@ -905,28 +979,6 @@ struct llama_rolling_prefill::impl {
             }
         }
 
-        if (borrowed) {
-            for (group_ctx & g : groups) {
-                device_ctx & d = devices[g.id];
-                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
-                    const size_t expert_size = g.banks[ip]->nb[2];
-                    if (!g.backup_banks[ip].empty()) {
-                        upload_via_staging(d, g.banks[ip], (size_t) g.slot_base * expert_size,
-                                g.backup_banks[ip].data(), g.backup_banks[ip].size());
-                    }
-                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
-                            if (!g.backup_scales[ip][k].empty()) {
-                                const int64_t rows = g.scale_rows[ip][k];
-                                upload_via_staging(d, scale_bank, (size_t) g.slot_base * rows * sizeof(float),
-                                        g.backup_scales[ip][k].data(), g.backup_scales[ip][k].size());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         for (device_ctx & d : devices) {
             if (d.copy_initialized && d.copy_backend) {
                 ggml_backend_synchronize(d.copy_backend.get());
@@ -934,11 +986,15 @@ struct llama_rolling_prefill::impl {
                 d.chunk_in_flight[1] = false;
             }
         }
-        for (group_ctx & g : groups) {
-            std::vector<std::vector<uint8_t>>().swap(g.backup_banks);
-            std::vector<std::array<std::vector<uint8_t>, LLAMA_MOE_CACHE_SCALE_COUNT>>().swap(g.backup_scales);
+        if (!keep_backup) {
+            for (group_ctx & g : groups) {
+                std::vector<std::vector<uint8_t>>().swap(g.backup_banks);
+                std::vector<std::array<std::vector<uint8_t>, LLAMA_MOE_CACHE_SCALE_COUNT>>().swap(g.backup_scales);
+            }
+            backup_valid = false;
         }
         rolling_active = false;
+        restore_started = false;
     }
 };
 
@@ -1008,6 +1064,10 @@ void llama_rolling_prefill::wait_layer(ggml_backend_t compute_backend, int32_t i
 
 void llama_rolling_prefill::release_layer(ggml_backend_t compute_backend, int32_t il) {
     pimpl->release_layer(compute_backend, il);
+}
+
+void llama_rolling_prefill::start_restore(ggml_backend_t compute_backend) {
+    pimpl->start_restore(compute_backend);
 }
 
 void llama_rolling_prefill::end(ggml_backend_t compute_backend) {

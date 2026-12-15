@@ -36,6 +36,7 @@ public:
     void begin();
     void wait_layer(ggml_backend_t compute_backend, int32_t il);
     void release_layer(ggml_backend_t compute_backend, int32_t il);
+    void start_restore(ggml_backend_t compute_backend);
     void end(ggml_backend_t compute_backend);
 
 private:
