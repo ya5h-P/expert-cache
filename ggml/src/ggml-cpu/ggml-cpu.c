@@ -1783,6 +1783,9 @@ static void ggml_compute_forward_mul_mat_id(
     char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
 
+    int32_t * active_experts = // [1 + n_as]: [0] = n_active, [1..n_active] = active expert indices
+        incr_ptr_aligned(&wdata_cur, (n_as + 1)*sizeof(int32_t), sizeof(int64_t));
+
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
@@ -1813,6 +1816,18 @@ static void ggml_compute_forward_mul_mat_id(
 #else
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                if (ne13 == 1 && ne12 == ids->ne[1] && ne11 == 1) {
+                    bool any_active = false;
+                    for (int id = 0; id < n_ids; ++id) {
+                        if (*(const int32_t *)((const char *) ids->data + i12*ids->nb[1] + id*ids->nb[0]) != -1) {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                    if (!any_active) {
+                        continue;
+                    }
+                }
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
                     if (ne11 == n_ids && *(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + i11*ids->nb[0]) == -1) {
                         continue;
@@ -1837,6 +1852,8 @@ static void ggml_compute_forward_mul_mat_id(
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 
+        int32_t n_active = 0;
+
         // group rows by src0 matrix
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
             for (int id = 0; id < n_ids; ++id) {
@@ -1849,26 +1866,25 @@ static void ggml_compute_forward_mul_mat_id(
                     continue;
                 }
 
+                if (matrix_row_counts[i02] == 0) {
+                    active_experts[1 + n_active++] = i02;
+                    atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + i02);
+                    *current_chunk_ctr = nth;
+                }
+
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
             }
         }
-    }
-
-    // reset current_chunk
-    for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
-        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
-        *current_chunk_ctr = nth;
+        active_experts[0] = n_active;
     }
 
     ggml_barrier(params->threadpool);
 
-    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+    const int32_t n_active = active_experts[0];
+    for (int ia = 0; ia < n_active; ++ia) {
+        const int cur_a = active_experts[1 + ia];
         const int64_t cne1 = matrix_row_counts[cur_a];
-
-        if (cne1 == 0) {
-            continue;
-        }
 
         // tiled takes over if profitable for this expert (see tiled.h)
         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
@@ -3112,6 +3128,8 @@ struct ggml_cplan ggml_graph_plan(
                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
                         // atomic_current_chunk
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                        // active_experts
+                        cur += (n_as + 1)*sizeof(int32_t) + sizeof(int64_t);
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);

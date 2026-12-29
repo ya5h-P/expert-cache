@@ -278,13 +278,13 @@ static __global__ void flash_attn_ext_vec(
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     if constexpr (!use_kv_rows) {
-        K += blockIdx.y*nthreads * s11;
-        V += blockIdx.y*nthreads * s21;
+        K += int64_t(blockIdx.y)*nthreads * s11;
+        V += int64_t(blockIdx.y)*nthreads * s21;
     }
-    maskh += blockIdx.y*nthreads;
+    maskh += int64_t(blockIdx.y)*nthreads;
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
-             K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+             K += use_kv_rows ? 0 : int64_t(gridDim.y)*nthreads*s11, V += use_kv_rows ? 0 : int64_t(gridDim.y)*nthreads*s21, maskh += int64_t(gridDim.y)*nthreads) {
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -295,7 +295,7 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
-#pragma unroll
+#pragma unroll 8
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;

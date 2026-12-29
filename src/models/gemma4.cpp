@@ -399,11 +399,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                     LLM_NORM_RMS, il);
             cb(cur_moe, "ffn_norm_2", il);
 
-            // custom MoE logits calculation (router operates on attn_out, not cur)
+            // multiply before scaling so rms_norm + mul fuses and scale runs on [n_expert] logits
             ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
-            tmp = ggml_scale(ctx0, tmp, 1.0f / sqrtf((float) n_embd));
             tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
             ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_rows]
+            logits = ggml_scale(ctx0, logits, 1.0f / sqrtf((float) n_embd));
             cb(logits, "ffn_moe_logits", il);
 
             cur_moe = build_moe_ffn(cur_moe,
