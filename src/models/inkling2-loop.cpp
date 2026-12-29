@@ -231,7 +231,7 @@ void llama_model_inkling2_loop::capture_rolling_snapshot(
     snap.has_rep        = inp_rs->has_rep;
     snap.rs_n_conv      = inp_rs->n_conv;
     snap.rs_n_pend      = inp_rs->n_pend;
-    snap.use_1d_rel_pos = true;
+    snap.use_1d_rel_pos = inp->self_rel_pos->ne[1] == 1;
     snap.mask_type      = inp_attn->self_attn_mask.raw->type;
     for (int d = 0; d < 4; ++d) {
         snap.base_mask_ne[d] = inp_attn->self_attn_mask.raw->ne[d];
