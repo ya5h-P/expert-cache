@@ -26,8 +26,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type t
     GGML_UNUSED_VARS(glu_op, glu_limit, gate_scale);
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
 
-    // NVFP4 weight scale (per tensor, or of the expert of this tile), 1 without.
-    const float scale = type == GGML_TYPE_NVFP4 && x_scale ? *x_scale : 1.0f;
+    // Weight scale (per tensor, or of the expert of this tile), 1 without.
+    const float scale = x_scale ? *x_scale : 1.0f;
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
@@ -88,10 +88,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
 
     const bool y_scale_used = type == GGML_TYPE_NVFP4 && y_scale != nullptr;
 
-    // NVFP4: load the weight scales once, 1 without scales. Without fusion x_scale is the weight scale attached to the MUL_MAT.
-    constexpr bool fused_nvfp4 = has_fusion && type == GGML_TYPE_NVFP4;
-    const float scale_up   = type == GGML_TYPE_NVFP4 && x_scale ? *x_scale : 1.0f;
-    const float scale_gate = fused_nvfp4 && gate_scale ? *gate_scale : 1.0f;
+    // Load the weight scales once, 1 without scales. Without fusion x_scale is the weight scale attached to the MUL_MAT.
+    const float scale_up   = x_scale ? *x_scale : 1.0f;
+    const float scale_gate = has_fusion && gate_scale ? *gate_scale : 1.0f;
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
@@ -120,9 +119,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                             up   *= y_scale[j];
                             gate *= y_scale[j];
                         }
-                        up   *= scale_up;
-                        gate *= scale_gate;
                     }
+                    up   *= scale_up;
+                    gate *= scale_gate;
                     dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(ggml_cuda_op_glu_single(glu_op, gate, up, glu_limit));
                 } else {
                     float value = sum[(j0/tile_C::J + n)*tile_C::ne + l];

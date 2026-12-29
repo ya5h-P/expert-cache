@@ -556,7 +556,7 @@ static inline float ggml_e8m0_to_fp32_half(uint8_t x) {
 // Returns value * 0.5 to match kvalues_mxfp4 convention (kvalues = 2 * E2M1_float)
 static inline float ggml_ue4m3_to_fp32(uint8_t x) {
     // TODO: reject invalid unsigned E4M3 scales instead of decoding NaN as zero or ignoring the sign bit.
-    if (x == 0 || x == 0x7F) {
+    if (x == 0 || (x & 0x7F) == 0x7F) {
         return 0.0f;
     }
     int   exp = (x >> 3) & 0xF;

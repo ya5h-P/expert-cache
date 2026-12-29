@@ -26,13 +26,17 @@
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;
+    const int32_t * pos_q;
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
     uint3   gqa_ratio; // fastdiv values, the mma kernel wraps the padded Q heads of a K/V head with them
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio};
+        if (pos_q) {
+            return {bias + first_query*query_stride + head*n_bins, bias_idxs, pos_q + first_query, n_bins, n_keys, query_stride, gqa_ratio};
+        }
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, nullptr, n_bins, n_keys, query_stride, gqa_ratio};
     }
 
     __device__ float add_bin(float mask, int query, int bin) const {
@@ -40,7 +44,15 @@ struct fattn_bias_indexed {
     }
 
     __device__ float add(float mask, int query, int key) const {
-        return add_bin(mask, query, bias_idxs[query*n_keys + key]);
+        int bin;
+        if (pos_q) {
+            const uint32_t d = (uint32_t) (pos_q[query] - bias_idxs[key]);
+            const uint32_t ext = (uint32_t) (n_bins - 1);
+            bin = d < ext ? (int) d : (int) ext;
+        } else {
+            bin = bias_idxs[query*n_keys + key];
+        }
+        return add_bin(mask, query, bin);
     }
 };
 
@@ -1084,8 +1096,10 @@ void launch_fattn(
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+                           (bias_indexed && bias_idxs->ne[1] == 1 && bias_idxs->ne[0] == (mask ? mask->ne[0] : K->ne[1]) + bias->ne[2])
+                               ? ((const int32_t *) bias_idxs->data) + (mask ? mask->ne[0] : K->ne[1]) : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
-                           bias_indexed ? bias_idxs->ne[0] : 0,
+                           bias_indexed ? (mask ? mask->ne[0] : K->ne[1]) : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
                            bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
     );

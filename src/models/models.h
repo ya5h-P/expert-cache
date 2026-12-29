@@ -2,6 +2,7 @@
 
 #include "llama-model.h"
 #include "llama-graph.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-model-loader.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
@@ -1012,6 +1013,60 @@ struct llama_model_gemma3n : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct gemma4_rolling_ubatch_snapshot {
+    llama_ubatch ubatch;
+    int32_t      n_outputs = 0;
+
+    uint32_t base_n_kv      = 0;
+    uint32_t base_n_kv_rows = 0;
+    uint32_t swa_n_kv       = 0;
+    uint32_t swa_n_kv_rows  = 0;
+
+    ggml_type mask_type         = GGML_TYPE_F16;
+    int64_t   base_mask_ne[4]   = { 0, 0, 0, 0 };
+    int64_t   base_rows_ne[2]   = { 0, 0 };
+    int64_t   swa_mask_ne[4]    = { 0, 0, 0, 0 };
+    int64_t   swa_rows_ne[2]    = { 0, 0 };
+
+    std::vector<uint8_t> pos_bytes;
+
+    std::vector<uint8_t> base_k_idxs;
+    std::vector<uint8_t> base_v_idxs;
+    std::vector<uint8_t> base_kq_mask_raw;
+    std::vector<uint8_t> base_kq_mask_rows;
+
+    std::vector<uint8_t> swa_k_idxs;
+    std::vector<uint8_t> swa_v_idxs;
+    std::vector<uint8_t> swa_kq_mask_raw;
+    std::vector<uint8_t> swa_kq_mask_rows;
+
+    bool    prune_shared    = false;
+    int64_t n_slices        = 0;
+    int64_t n_slice_outputs = 0;
+    int64_t n_rows_pruned   = 0;
+    int64_t prune_base_ne0  = 0;
+    int64_t prune_swa_ne0   = 0;
+    std::vector<uint8_t> prune_ids;
+    std::vector<uint8_t> prune_keep;
+    std::vector<uint8_t> prune_mask_base;
+    std::vector<uint8_t> prune_mask_swa;
+
+    // Optional pre-uploaded device tensors owned by the rolling adapter (valid for current chunk)
+    ggml_tensor * dev_pos               = nullptr;
+    ggml_tensor * dev_base_k_idxs       = nullptr;
+    ggml_tensor * dev_base_v_idxs       = nullptr;
+    ggml_tensor * dev_base_kq_mask_raw  = nullptr;
+    ggml_tensor * dev_base_kq_mask_rows = nullptr;
+    ggml_tensor * dev_swa_k_idxs        = nullptr;
+    ggml_tensor * dev_swa_v_idxs        = nullptr;
+    ggml_tensor * dev_swa_kq_mask_raw   = nullptr;
+    ggml_tensor * dev_swa_kq_mask_rows  = nullptr;
+    ggml_tensor * dev_prune_ids         = nullptr;
+    ggml_tensor * dev_prune_keep        = nullptr;
+    ggml_tensor * dev_prune_mask_base   = nullptr;
+    ggml_tensor * dev_prune_mask_swa    = nullptr;
+};
+
 struct llama_model_gemma4 : public llama_model_base {
     llama_model_gemma4(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -1019,9 +1074,14 @@ struct llama_model_gemma4 : public llama_model_base {
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
 
     struct graph : public llm_graph_context {
+        struct no_build {};
+
         const int64_t n_embd_per_layer;
 
         graph(const llm_graph_params & params);
+        graph(const llm_graph_params & params, no_build) :
+            llm_graph_context(params),
+            n_embd_per_layer(model.hparams.n_embd_per_layer) {}
 
         // TODO: refactor in common "per-layer" functionality [TAG_PER_LAYER]
         ggml_tensor * build_inp_per_layer();
@@ -1029,6 +1089,29 @@ struct llama_model_gemma4 : public llama_model_base {
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    void capture_rolling_snapshot(
+            const llm_graph_params & params,
+            gemma4_rolling_ubatch_snapshot & snap) const;
+
+    ggml_cgraph * build_rolling_embed(
+            const llm_graph_params & params,
+            ggml_tensor * dev_res_slice,
+            ggml_tensor * dev_ple_slice) const;
+
+    ggml_cgraph * build_rolling_layer(
+            const llm_graph_params & params,
+            int il,
+            const gemma4_rolling_ubatch_snapshot & snap,
+            const float * host_res,
+            ggml_tensor * dev_res_slice,
+            ggml_tensor * dev_ple_slice) const;
+
+    ggml_cgraph * build_rolling_head(
+            const llm_graph_params & params,
+            const gemma4_rolling_ubatch_snapshot & snap,
+            const float * host_res,
+            ggml_tensor * dev_res_slice) const;
 };
 
 struct llama_model_gemma4_assistant : public llama_model_base {
@@ -2800,11 +2883,82 @@ struct llama_model_inkling2 : public llama_model_base {
         // the normalized state stacks of mix(), keyed by their tensors
         ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
+        std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_states_t;
 
         std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+        std::map<ggml_tensor *, ggml_tensor *> padded_rel_bias;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct inkling2_rolling_ubatch_snapshot {
+    llama_ubatch ubatch = {};
+    int32_t  n_outputs      = 0;
+    uint32_t base_n_kv      = 0;
+    uint32_t base_n_kv_rows = 0;
+    uint32_t swa_n_kv       = 0;
+    uint32_t swa_n_kv_rows  = 0;
+    llama_memory_recurrent_context::rolling_state recr_st = {};
+
+    bool      has_rep        = false;
+    int64_t   rs_n_conv      = 0;
+    int64_t   rs_n_pend      = 0;
+    bool      use_1d_rel_pos = false;
+    ggml_type mask_type      = GGML_TYPE_F16;
+    int64_t   base_mask_ne[4] = {};
+    int64_t   swa_mask_ne[4]  = {};
+
+    std::vector<uint8_t> base_k_idxs;
+    std::vector<uint8_t> base_v_idxs;
+    std::vector<uint8_t> base_kq_mask_raw;
+    std::vector<uint8_t> base_kq_mask_rows;
+
+    std::vector<uint8_t> swa_k_idxs;
+    std::vector<uint8_t> swa_v_idxs;
+    std::vector<uint8_t> swa_kq_mask_raw;
+    std::vector<uint8_t> swa_kq_mask_rows;
+
+    std::vector<uint8_t> rel_pos;
+    std::vector<uint8_t> rel_pos_swa;
+
+    std::vector<uint8_t> rs_s_copy;
+    std::vector<uint8_t> rs_rep_n;
+    std::vector<uint8_t> rs_rep_cols;
+
+    // optional GPU-resident copies pre-uploaded once per chunk to avoid per-layer H2D stalls
+    ggml_tensor * dev_pos          = nullptr;
+    ggml_tensor * dev_base_k_idxs  = nullptr;
+    ggml_tensor * dev_base_v_idxs  = nullptr;
+    ggml_tensor * dev_base_kq_mask = nullptr;
+    ggml_tensor * dev_swa_k_idxs   = nullptr;
+    ggml_tensor * dev_swa_v_idxs   = nullptr;
+    ggml_tensor * dev_swa_kq_mask  = nullptr;
+    ggml_tensor * dev_rel_pos      = nullptr;
+    ggml_tensor * dev_rel_pos_swa  = nullptr;
+    ggml_tensor * dev_rs_s_copy    = nullptr;
+    ggml_tensor * dev_rs_rep_n     = nullptr;
+    ggml_tensor * dev_rs_rep_cols  = nullptr;
+};
+
+struct inkling2_rolling_layer_io {
+    int  il       = 0;
+    int  ip       = 0;
+    int  visit    = 0;
+    bool has_loop = false;
+
+    ggml_tensor * dev_cur_in      = nullptr;
+    ggml_tensor * dev_cur_out     = nullptr;
+    ggml_tensor * dev_block_out   = nullptr;
+    ggml_tensor * dev_bank_out_in = nullptr;
+
+    const float * host_cur_in      = nullptr;
+    const float * host_bank_out_in = nullptr;
+
+    std::vector<ggml_tensor *> dev_blocks_in;
+    std::vector<const float *> host_blocks_in;
+    std::vector<ggml_tensor *> dev_bank_in;
+    std::vector<const float *> host_bank_in;
 };
 
 // the cache slots after the physical layers repeat the core [core_start, core_end) for each later pass
@@ -2829,9 +2983,31 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     struct graph : public llama_model_inkling2::graph {
         graph(const llm_graph_params & params);
+        graph(const llm_graph_params & params, no_build) : llama_model_inkling2::graph(params, no_build{}) {}
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    void capture_rolling_snapshot(
+            const llm_graph_params & params,
+            inkling2_rolling_ubatch_snapshot & snap) const;
+
+    ggml_cgraph * build_rolling_embed(
+            const llm_graph_params & params,
+            ggml_tensor * dev_cur_out) const;
+
+    ggml_cgraph * build_rolling_layer(
+            const llm_graph_params & params,
+            const inkling2_rolling_layer_io & io,
+            const inkling2_rolling_ubatch_snapshot & snap) const;
+
+    ggml_cgraph * build_rolling_head(
+            const llm_graph_params & params,
+            const inkling2_rolling_ubatch_snapshot & snap,
+            ggml_tensor * dev_cur_in,
+            const float * host_cur_in,
+            const std::vector<ggml_tensor *> & dev_blocks_in,
+            const std::vector<const float *> & host_blocks_in) const;
 };
 
 struct llama_model_lfm2 : public llama_model_base {
@@ -3249,10 +3425,74 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct qwen4exp_rolling_ubatch_snapshot {
+    llama_ubatch ubatch;
+    int32_t      n_outputs      = 0;
+    uint32_t     attn_n_kv      = 0;
+    uint32_t     attn_n_kv_rows = 0;
+    uint32_t     idx_n_kv       = 0;
+    uint32_t     idx_n_kv_rows  = 0;
+    llama_memory_recurrent_context::rolling_state recr_st;
+
+    bool     has_rep       = false;
+    int64_t  rs_n_conv     = 0;
+    int64_t  rs_n_pend     = 0;
+    bool     has_kpool     = false;
+    uint32_t n_kpool       = 0;
+    uint32_t n_kpool_new   = 0;
+    uint32_t n_kpool_sel   = 0;
+    bool      has_attn_mask  = false;
+    ggml_type attn_mask_type = GGML_TYPE_F16;
+    int64_t   attn_mask_ne[4] = { 0, 0, 0, 0 };
+    int64_t   attn_rows_ne[2] = { 0, 0 };
+
+    std::vector<uint8_t> pos_bytes;
+
+    std::vector<uint8_t> attn_k_idxs;
+    std::vector<uint8_t> attn_v_idxs;
+    std::vector<uint8_t> attn_kq_mask_raw;
+    std::vector<uint8_t> attn_kq_mask_rows;
+
+    std::vector<uint8_t> rs_s_copy;
+    std::vector<uint8_t> rs_rep_n;
+    std::vector<uint8_t> rs_rep_cols;
+
+    std::vector<uint8_t> kpool_k_idxs;
+    std::vector<uint8_t> kpool_pool_cells;
+    std::vector<uint8_t> kpool_pool_idxs;
+    std::vector<uint8_t> kpool_pool_mask;
+    std::vector<uint8_t> kpool_tail_idxs;
+    std::vector<uint8_t> kpool_new_pool_idxs;
+    std::vector<uint8_t> kpool_new_pool_rep;
+    std::vector<uint8_t> kpool_new_pool_pos;
+
+    std::vector<uint8_t> ple_rows;
+
+    // Optional pre-uploaded device tensors owned by the rolling adapter (valid for current chunk)
+    ggml_tensor * dev_pos                 = nullptr;
+    ggml_tensor * dev_attn_k_idxs         = nullptr;
+    ggml_tensor * dev_attn_v_idxs         = nullptr;
+    ggml_tensor * dev_attn_kq_mask_raw    = nullptr;
+    ggml_tensor * dev_attn_kq_mask_rows   = nullptr;
+    ggml_tensor * dev_rs_s_copy           = nullptr;
+    ggml_tensor * dev_rs_rep_n            = nullptr;
+    ggml_tensor * dev_rs_rep_cols         = nullptr;
+    ggml_tensor * dev_kpool_k_idxs        = nullptr;
+    ggml_tensor * dev_kpool_pool_cells    = nullptr;
+    ggml_tensor * dev_kpool_pool_idxs     = nullptr;
+    ggml_tensor * dev_kpool_pool_mask     = nullptr;
+    ggml_tensor * dev_kpool_tail_idxs     = nullptr;
+    ggml_tensor * dev_kpool_new_pool_idxs = nullptr;
+    ggml_tensor * dev_kpool_new_pool_rep  = nullptr;
+    ggml_tensor * dev_kpool_new_pool_pos  = nullptr;
+    ggml_tensor * dev_ple_rows            = nullptr;
+};
+
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+    class llm_graph_input_kpool_snapshot;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3261,6 +3501,26 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }
+
+    void capture_rolling_snapshot(
+            const llm_graph_params & params,
+            qwen4exp_rolling_ubatch_snapshot & snap) const;
+
+    ggml_cgraph * build_rolling_embed(
+            const llm_graph_params & params,
+            ggml_tensor * dev_res_hc_slice = nullptr) const;
+
+    ggml_cgraph * build_rolling_layer(
+            const llm_graph_params & params,
+            int il,
+            const qwen4exp_rolling_ubatch_snapshot & snap,
+            const float * host_res_hc,
+            ggml_tensor * dev_res_hc_slice = nullptr) const;
+
+    ggml_cgraph * build_rolling_head(
+            const llm_graph_params & params,
+            const float * host_res_hc,
+            ggml_tensor * dev_res_hc_slice = nullptr) const;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

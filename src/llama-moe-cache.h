@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -85,6 +86,9 @@ public:
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
+    // true if a CPU split only computes an empty MoE miss part and can be skipped
+    bool should_skip_split(ggml_cgraph * graph);
+
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
@@ -143,6 +147,21 @@ public:
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
     llama_test_moe_cache_host_info host_info() const;
+
+    // pool-tail borrowing for layer-major rolling prefill
+    struct borrow_pool {
+        ggml_backend_t backend = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+        size_t offset = 0;
+        size_t size   = 0;
+    };
+
+    bool borrow_pool_tail(const std::unordered_map<ggml_backend_t, size_t> & want_bytes, std::vector<borrow_pool> & out) const;
+    bool has_pool_data(ggml_backend_t backend) const;
+    double pool_occupancy(ggml_backend_t backend) const;
+    bool evict_pool_tail(ggml_backend_t backend);
+    bool consume_tail_dirty();
+    void release_tail_slots() const;
 
 private:
     struct impl;

@@ -510,6 +510,7 @@ struct ggml_threadpool {
     atomic_bool stop;         // Used for stopping the threadpool altogether
     atomic_bool pause;        // Used for pausing the threadpool or individual threads
     atomic_int  abort;        // Used for aborting processing of a graph
+    atomic_int  n_waiters;    // Threads sleeping or entering cond_wait
 
     struct ggml_compute_state * workers;   // per thread state
     int          n_threads;   // Number of threads in the pool
@@ -1881,13 +1882,16 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
+    const struct ggml_tensor * scale = dst->src[3];
+    const bool inline_scale = scale != NULL && ids->ne[1] <= 8;
+
     const int32_t n_active = active_experts[0];
     for (int ia = 0; ia < n_active; ++ia) {
         const int cur_a = active_experts[1 + ia];
         const int64_t cne1 = matrix_row_counts[cur_a];
 
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        if (!inline_scale && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
 
@@ -1937,6 +1941,27 @@ static void ggml_compute_forward_mul_mat_id(
                 src0_cur, matrix_rows, row_size, src1_cont, wdata
             );
 
+            if (inline_scale) {
+                const char * sd = (const char *) scale->data;
+                const bool per_ch_exp = scale->ne[0] == ne0 && scale->ne[1] == ne02;
+                const bool per_expert = ggml_nelements(scale) == ne02;
+                const float s_exp = per_ch_exp ? 1.0f : *(const float *) (sd + (per_expert ? cur_a*scale->nb[0] : 0));
+                const char * sp = per_ch_exp ? sd + cur_a*scale->nb[1] : NULL;
+                for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                    float * dp = (float *) ((char *) dst->data + row_mapping.i1*nb1 + row_mapping.i2*nb2);
+                    if (per_ch_exp) {
+                        for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                            dp[ir0] *= *(const float *) (sp + ir0*scale->nb[0]);
+                        }
+                    } else {
+                        for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                            dp[ir0] *= s_exp;
+                        }
+                    }
+                }
+            }
+
             if (nth >= nchunk0 * nchunk1) {
                 break;
             }
@@ -1945,7 +1970,9 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 
-    ggml_compute_forward_mul_mat_id_scale(params, dst);
+    if (!inline_scale) {
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+    }
 }
 
 /////////////////////////////////
@@ -3452,11 +3479,13 @@ static inline bool ggml_graph_compute_check_for_work(struct ggml_compute_state *
     }
 
     ggml_mutex_lock_shared(&threadpool->mutex);
+    atomic_fetch_add_explicit(&threadpool->n_waiters, 1, memory_order_seq_cst);
     while (!ggml_graph_compute_thread_ready(state)) {
         // No new work. Wait for the signal.
         GGML_PRINT_DEBUG("thread #%d waiting for work (sleeping)\n", state->ith);
         ggml_cond_wait(&threadpool->cond, &threadpool->mutex);
     }
+    atomic_fetch_sub_explicit(&threadpool->n_waiters, 1, memory_order_relaxed);
     ggml_mutex_unlock_shared(&threadpool->mutex);
 
     return state->pending;
@@ -3502,18 +3531,26 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
 // Start processing new graph
 static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int n_threads)
 {
-    // Always take the mutex here because the worker threads are doing hybrid poll/wait
-
-    ggml_mutex_lock(&threadpool->mutex);
-
     // Update the number of active threads and the graph count
     int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
     n_graph = ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | (n_threads & GGML_THREADPOOL_N_THREADS_MASK);
 
     GGML_PRINT_DEBUG("compute-kickoff: n_threads %d n_graph %d\n", n_threads, n_graph);
 
-    // Indicate the graph is ready to be processed
-    // We need the full seq-cst fence here because of the polling threads (used in thread_sync)
+    // Fast path: skip mutex + cond_broadcast when no worker is sleeping or paused.
+    // seq_cst pairs with n_waiters increment + thread_ready check in check_for_work.
+    if (!atomic_load_explicit(&threadpool->pause, memory_order_relaxed)) {
+        atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_seq_cst);
+        if (atomic_load_explicit(&threadpool->n_waiters, memory_order_seq_cst) == 0) {
+            return;
+        }
+        ggml_mutex_lock(&threadpool->mutex);
+        ggml_cond_broadcast(&threadpool->cond);
+        ggml_mutex_unlock(&threadpool->mutex);
+        return;
+    }
+
+    ggml_mutex_lock(&threadpool->mutex);
     atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_seq_cst);
 
     if (threadpool->pause) {

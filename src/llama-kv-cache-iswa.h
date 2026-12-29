@@ -140,11 +140,20 @@ public:
     const llama_kv_cache_context * get_base() const;
     const llama_kv_cache_context * get_swa()  const;
 
+    void set_rolling_state(
+            size_t u_idx,
+            uint32_t base_n_kv, uint32_t base_n_kv_rows,
+            uint32_t swa_n_kv,  uint32_t swa_n_kv_rows);
+    void clear_rolling_state();
+
 private:
     //llama_kv_cache_iswa * kv;
 
     // the index of the next ubatch to process
     size_t i_next = 0;
+
+    bool   rolling_saved_iswa = false;
+    size_t rolling_saved_next = 0;
 
     std::vector<llama_ubatch> ubatches;
 

@@ -202,12 +202,10 @@ static __global__ void ggml_cuda_mmvq_kernel(
         gate_bias     = (const float *) fusion.gate_bias;
         active_glu    = fusion.glu_op;
         glu_limit     = fusion.glu_limit;
-        if constexpr (type == GGML_TYPE_NVFP4) {
-            use_scale      = fusion.x_scale    != nullptr;
-            use_gate_scale = fusion.gate_scale != nullptr && use_gate;
-            x_scale        = (const float *) fusion.x_scale;
-            gate_scale     = (const float *) fusion.gate_scale;
-        }
+        use_scale      = fusion.x_scale    != nullptr;
+        use_gate_scale = fusion.gate_scale != nullptr && use_gate;
+        x_scale        = (const float *) fusion.x_scale;
+        gate_scale     = (const float *) fusion.gate_scale;
     }
 
 
@@ -244,13 +242,11 @@ static __global__ void ggml_cuda_mmvq_kernel(
                     gate_biases[j] = gate_bias[j * stride_col_dst + threadIdx.x];
                 }
             }
-            if constexpr (type == GGML_TYPE_NVFP4) {
-                if (use_scale) {
-                    x_scales = x_scale[ids ? channel_x : 0];
-                }
-                if (use_gate_scale) {
-                    gate_scales = gate_scale[ids ? channel_x : 0];
-                }
+            if (use_scale) {
+                x_scales = x_scale[ids ? channel_x : 0];
+            }
+            if (use_gate_scale) {
+                gate_scales = gate_scale[ids ? channel_x : 0];
             }
         }
     }
@@ -371,15 +367,11 @@ static __global__ void ggml_cuda_mmvq_kernel(
                 if (threadIdx.x == uint32_t(i) && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst)) {
                     float result = tmp[j][i];
                     if constexpr (has_fusion) {
-                        if constexpr (type == GGML_TYPE_NVFP4) {
-                            result *= x_scales;
-                        }
+                        result *= x_scales;
                         result += x_biases[j];
                         if (use_gate) {
                             float gate_value = tmp_gate[j][i];
-                            if constexpr (type == GGML_TYPE_NVFP4) {
-                                gate_value *= gate_scales;
-                            }
+                            gate_value *= gate_scales;
                             gate_value += gate_biases[j];
                             switch (active_glu) {
                                 case GGML_GLU_OP_SWIGLU:
@@ -479,10 +471,8 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
         gate_bias  = (const float *) fusion.gate_bias;
         active_glu = fusion.glu_op;
         glu_limit  = fusion.glu_limit;
-        if constexpr (type == GGML_TYPE_NVFP4) {
-            x_scale    = (const float *) fusion.x_scale;
-            gate_scale = (const float *) fusion.gate_scale;
-        }
+        x_scale    = (const float *) fusion.x_scale;
+        gate_scale = (const float *) fusion.gate_scale;
     }
 
     const uint32_t token_idx   = threadIdx.y;
@@ -549,20 +539,16 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
 
-            if constexpr (type == GGML_TYPE_NVFP4) {
-                if (x_scale) {
-                    result *= x_scale[channel_x];
-                }
+            if (x_scale) {
+                result *= x_scale[channel_x];
             }
             if (x_bias) {
                 result += x_bias[bias_idx];
             }
             if (use_gate) {
                 float gate_value = tmp_gate[threadIdx.x];
-                if constexpr (type == GGML_TYPE_NVFP4) {
-                    if (gate_scale) {
-                        gate_value *= gate_scale[channel_x];
-                    }
+                if (gate_scale) {
+                    gate_value *= gate_scale[channel_x];
                 }
                 if (gate_bias) {
                     gate_value += gate_bias[bias_idx];
@@ -1059,9 +1045,7 @@ void ggml_cuda_mul_mat_vec_q(
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc));
         GGML_ASSERT(  ids || dst->ne[1] == 1);
-        // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
-        // non-negligible for some models such as gpt-oss-20b
-        GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
+        // Scale fusion is allowed for all quantized types.
 
         if (fusion->shared_up) {
             GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);

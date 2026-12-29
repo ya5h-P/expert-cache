@@ -497,9 +497,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
+    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for quantized per-tensor scales
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+        (ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
     ggml_cuda_mm_fusion_args_host fusion = {};
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
@@ -645,9 +645,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4, few-row mmq for F8_E4M3
+    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for quantized types
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
+        (ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
         ggml_is_contiguous(ggml_get_src_scale(dst, 0));
     ggml_cuda_mm_fusion_args_host fusion = {};
     if (scale_fold) {

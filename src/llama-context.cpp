@@ -10,6 +10,11 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-rolling-prefill.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "models/models.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -1049,6 +1054,7 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_skip_split_callback(sched.get(), sched_skip_split, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
@@ -2679,6 +2685,1282 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+namespace {
+
+struct llama_rolling_adapter {
+    virtual ~llama_rolling_adapter() = default;
+    virtual const char * name() const = 0;
+    virtual uint32_t default_super_chunk() const { return 4096u; }
+    virtual const std::vector<int32_t> * visit_order() const { return nullptr; }
+
+    virtual void begin_chunk() = 0;
+    virtual void capture_snapshot(const llm_graph_params & gparams) = 0;
+    virtual size_t n_ubatches() const = 0;
+    virtual const llama_ubatch & ubatch_at(size_t u) const = 0;
+    virtual int32_t n_outputs_at(size_t u) const = 0;
+
+    virtual bool alloc_chunk_state(uint32_t chunk_tokens, ggml_backend_t compute_backend, bool want_gpu_res, bool & use_gpu_res) = 0;
+    virtual void sync_host_state_out(size_t u, ggml_tensor * t_out, ggml_backend_sched_t sched) = 0;
+
+    virtual void apply_rolling_state(size_t u_base, size_t u) = 0;
+    virtual void clear_rolling_state() = 0;
+
+    virtual ggml_cgraph * build_embed(size_t u, const llm_graph_params & gparams) = 0;
+    virtual ggml_cgraph * build_layer(size_t u, int32_t il, const llm_graph_params & gparams) = 0;
+    virtual ggml_cgraph * build_head (size_t u, const llm_graph_params & gparams) = 0;
+};
+
+struct qwen4exp_rolling_adapter final : llama_rolling_adapter {
+    const llama_model_qwen4exp * qwen4exp_model;
+    llama_memory_hybrid_idx_context * mctx_hyb;
+    int64_t n_embd;
+    int64_t hc;
+
+    std::vector<qwen4exp_rolling_ubatch_snapshot> snaps;
+    ggml_context_ptr ctx_dev_res_hc;
+    ggml_backend_buffer_ptr buf_dev_res_hc;
+    ggml_context_ptr ctx_dev_snap;
+    ggml_backend_buffer_ptr buf_dev_snap;
+    std::vector<ggml_tensor *> dev_res_hc_slices;
+    std::vector<std::vector<float>> host_res_hc;
+    bool gpu_res = false;
+
+    qwen4exp_rolling_adapter(const llama_model_qwen4exp * m, llama_memory_hybrid_idx_context * mc) :
+        qwen4exp_model(m),
+        mctx_hyb(mc),
+        n_embd(m->hparams.n_embd),
+        hc(m->hparams.dsv4_hc_mult) {
+    }
+
+    const char * name() const override { return "qwen4exp"; }
+
+    void begin_chunk() override {
+        snaps.clear();
+        buf_dev_snap.reset();
+        ctx_dev_snap.reset();
+        buf_dev_res_hc.reset();
+        ctx_dev_res_hc.reset();
+        dev_res_hc_slices.clear();
+        host_res_hc.clear();
+        gpu_res = false;
+    }
+
+    void capture_snapshot(const llm_graph_params & gparams) override {
+        qwen4exp_rolling_ubatch_snapshot snap;
+        qwen4exp_model->capture_rolling_snapshot(gparams, snap);
+        snaps.push_back(std::move(snap));
+    }
+
+    size_t n_ubatches() const override { return snaps.size(); }
+    const llama_ubatch & ubatch_at(size_t u) const override { return snaps[u].ubatch; }
+    int32_t n_outputs_at(size_t u) const override { return snaps[u].n_outputs; }
+
+    bool alloc_chunk_state(uint32_t chunk_tokens, ggml_backend_t compute_backend, bool want_gpu_res, bool & use_gpu_res) override {
+        dev_res_hc_slices.assign(snaps.size(), nullptr);
+        gpu_res = false;
+        if (want_gpu_res && compute_backend != nullptr) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+            size_t free_vram = 0, total_vram = 0;
+            ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+            const size_t res_hc_bytes = (size_t) chunk_tokens * n_embd * hc * sizeof(float);
+            if (free_vram >= res_hc_bytes + 256ull * 1024 * 1024) {
+                ggml_init_params p = { (1 + snaps.size()) * ggml_tensor_overhead(), nullptr, true };
+                ctx_dev_res_hc.reset(ggml_init(p));
+                if (ctx_dev_res_hc) {
+                    ggml_tensor * base = ggml_new_tensor_3d(ctx_dev_res_hc.get(), GGML_TYPE_F32, n_embd, hc, chunk_tokens);
+                    ggml_set_name(base, "rolling_res_hc_dev");
+                    buf_dev_res_hc.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                            ctx_dev_res_hc.get(), ggml_backend_dev_buffer_type(dev)));
+                    if (buf_dev_res_hc) {
+                        int64_t tok_off = 0;
+                        for (size_t u = 0; u < snaps.size(); ++u) {
+                            const int64_t nt = snaps[u].ubatch.n_tokens;
+                            dev_res_hc_slices[u] = ggml_view_3d(ctx_dev_res_hc.get(), base,
+                                    n_embd, hc, nt, base->nb[1], base->nb[2], (size_t) tok_off * base->nb[2]);
+                            tok_off += nt;
+                        }
+                        gpu_res = true;
+                    } else {
+                        ctx_dev_res_hc.reset();
+                    }
+                }
+            }
+        }
+        if (gpu_res && compute_backend != nullptr && !snaps.empty()) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+            const auto * mctx_attn = mctx_hyb->get_attn();
+            const auto * mctx_idx  = mctx_hyb->get_idx();
+            const auto & hparams   = qwen4exp_model->hparams;
+            const size_t n_snap_tensors = snaps.size() * 17;
+            ggml_init_params sp = { n_snap_tensors * ggml_tensor_overhead(), nullptr, true };
+            ctx_dev_snap.reset(ggml_init(sp));
+            if (ctx_dev_snap) {
+                for (auto & s : snaps) {
+                    const int64_t nt = s.ubatch.n_tokens;
+                    if (!s.pos_bytes.empty()) {
+                        s.dev_pos = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32,
+                                nt * hparams.n_pos_per_embd());
+                    }
+                    if (!s.attn_k_idxs.empty()) {
+                        s.dev_attn_k_idxs = mctx_attn->build_input_k_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_attn_k_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.attn_v_idxs.empty()) {
+                        s.dev_attn_v_idxs = mctx_attn->build_input_v_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_attn_v_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (s.has_attn_mask && !s.attn_kq_mask_raw.empty()) {
+                        s.dev_attn_kq_mask_raw = ggml_new_tensor_4d(ctx_dev_snap.get(), s.attn_mask_type,
+                                s.attn_mask_ne[0], s.attn_mask_ne[1], s.attn_mask_ne[2], s.attn_mask_ne[3]);
+                    }
+                    if (s.has_attn_mask && !s.attn_kq_mask_rows.empty()) {
+                        s.dev_attn_kq_mask_rows = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32,
+                                s.attn_rows_ne[0], s.attn_rows_ne[1]);
+                    }
+                    if (!s.rs_s_copy.empty()) {
+                        s.dev_rs_s_copy = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, s.recr_st.n_rs);
+                    }
+                    if (s.has_rep) {
+                        if (!s.rs_rep_n.empty()) {
+                            s.dev_rs_rep_n = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, s.ubatch.n_seqs);
+                        }
+                        if (!s.rs_rep_cols.empty()) {
+                            s.dev_rs_rep_cols = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32, s.rs_n_conv, s.ubatch.n_seqs);
+                        }
+                    }
+                    if (s.has_kpool && mctx_idx != nullptr) {
+                        const uint32_t kpool  = hparams.indexer_kpool;
+                        const uint32_t n_pool = s.n_kpool;
+                        if (!s.kpool_k_idxs.empty()) {
+                            s.dev_kpool_k_idxs = mctx_idx->build_input_k_idxs(ctx_dev_snap.get(), s.ubatch);
+                            s.dev_kpool_k_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                        }
+                        if (!s.kpool_pool_cells.empty()) {
+                            s.dev_kpool_pool_cells = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, n_pool);
+                        }
+                        if (!s.kpool_pool_idxs.empty()) {
+                            s.dev_kpool_pool_idxs = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32, kpool, n_pool);
+                        }
+                        if (!s.kpool_pool_mask.empty()) {
+                            s.dev_kpool_pool_mask = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_F16, n_pool, nt);
+                        }
+                        if (!s.kpool_tail_idxs.empty()) {
+                            s.dev_kpool_tail_idxs = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32, kpool - 1, nt);
+                        }
+                        if (!s.kpool_new_pool_idxs.empty()) {
+                            s.dev_kpool_new_pool_idxs = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32, kpool, s.n_kpool_new);
+                        }
+                        if (!s.kpool_new_pool_rep.empty()) {
+                            s.dev_kpool_new_pool_rep = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I64, s.n_kpool_new);
+                        }
+                        if (!s.kpool_new_pool_pos.empty()) {
+                            s.dev_kpool_new_pool_pos = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, 4 * s.n_kpool_new);
+                        }
+                    }
+                    if (!s.ple_rows.empty() && hparams.ple_n_heads > 0) {
+                        s.dev_ple_rows = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32,
+                                (int64_t) hparams.ple_n_heads * nt);
+                    }
+                }
+                buf_dev_snap.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                        ctx_dev_snap.get(), ggml_backend_dev_buffer_type(dev)));
+                if (buf_dev_snap) {
+                    auto upload = [](ggml_tensor * t, const std::vector<uint8_t> & buf) {
+                        if (t && !buf.empty()) {
+                            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+                        }
+                    };
+                    for (auto & s : snaps) {
+                        upload(s.dev_pos,                 s.pos_bytes);
+                        upload(s.dev_attn_k_idxs,         s.attn_k_idxs);
+                        upload(s.dev_attn_v_idxs,         s.attn_v_idxs);
+                        upload(s.dev_attn_kq_mask_raw,    s.attn_kq_mask_raw);
+                        upload(s.dev_attn_kq_mask_rows,   s.attn_kq_mask_rows);
+                        upload(s.dev_rs_s_copy,           s.rs_s_copy);
+                        upload(s.dev_rs_rep_n,            s.rs_rep_n);
+                        upload(s.dev_rs_rep_cols,         s.rs_rep_cols);
+                        upload(s.dev_kpool_k_idxs,        s.kpool_k_idxs);
+                        upload(s.dev_kpool_pool_cells,    s.kpool_pool_cells);
+                        upload(s.dev_kpool_pool_idxs,     s.kpool_pool_idxs);
+                        upload(s.dev_kpool_pool_mask,     s.kpool_pool_mask);
+                        upload(s.dev_kpool_tail_idxs,     s.kpool_tail_idxs);
+                        upload(s.dev_kpool_new_pool_idxs, s.kpool_new_pool_idxs);
+                        upload(s.dev_kpool_new_pool_rep,  s.kpool_new_pool_rep);
+                        upload(s.dev_kpool_new_pool_pos,  s.kpool_new_pool_pos);
+                        upload(s.dev_ple_rows,            s.ple_rows);
+                    }
+                } else {
+                    ctx_dev_snap.reset();
+                    for (auto & s : snaps) {
+                        s.dev_pos = s.dev_attn_k_idxs = s.dev_attn_v_idxs = nullptr;
+                        s.dev_attn_kq_mask_raw = s.dev_attn_kq_mask_rows = nullptr;
+                        s.dev_rs_s_copy = s.dev_rs_rep_n = s.dev_rs_rep_cols = nullptr;
+                        s.dev_kpool_k_idxs = s.dev_kpool_pool_cells = s.dev_kpool_pool_idxs = nullptr;
+                        s.dev_kpool_pool_mask = s.dev_kpool_tail_idxs = s.dev_kpool_new_pool_idxs = nullptr;
+                        s.dev_kpool_new_pool_rep = s.dev_kpool_new_pool_pos = s.dev_ple_rows = nullptr;
+                    }
+                }
+            }
+        }
+        if (!gpu_res) {
+            host_res_hc.resize(snaps.size());
+            for (size_t u = 0; u < snaps.size(); ++u) {
+                host_res_hc[u].resize((size_t) snaps[u].ubatch.n_tokens * n_embd * hc);
+            }
+        }
+        use_gpu_res = gpu_res;
+        return true;
+    }
+
+    void sync_host_state_out(size_t u, ggml_tensor * t_out, ggml_backend_sched_t sched) override {
+        GGML_ASSERT(t_out != nullptr && ggml_is_contiguous(t_out));
+        ggml_backend_t backend_out = ggml_backend_sched_get_tensor_backend(sched, t_out);
+        GGML_ASSERT(backend_out != nullptr);
+        ggml_backend_tensor_get_async(backend_out, t_out, host_res_hc[u].data(), 0, host_res_hc[u].size() * sizeof(float));
+        ggml_backend_synchronize(backend_out);
+    }
+
+    void apply_rolling_state(size_t u_base, size_t u) override {
+        const auto & snap = snaps[u];
+        mctx_hyb->set_rolling_state(u_base + u, snap.attn_n_kv, snap.attn_n_kv_rows, snap.idx_n_kv, snap.idx_n_kv_rows, snap.recr_st);
+    }
+
+    void clear_rolling_state() override {
+        mctx_hyb->clear_rolling_state();
+    }
+
+    ggml_cgraph * build_embed(size_t u, const llm_graph_params & gparams) override {
+        return qwen4exp_model->build_rolling_embed(gparams, dev_res_hc_slices[u]);
+    }
+
+    ggml_cgraph * build_layer(size_t u, int32_t il, const llm_graph_params & gparams) override {
+        const float * host_ptr = gpu_res ? nullptr : host_res_hc[u].data();
+        return qwen4exp_model->build_rolling_layer(gparams, il, snaps[u], host_ptr, dev_res_hc_slices[u]);
+    }
+
+    ggml_cgraph * build_head(size_t u, const llm_graph_params & gparams) override {
+        const float * host_ptr = gpu_res ? nullptr : host_res_hc[u].data();
+        return qwen4exp_model->build_rolling_head(gparams, host_ptr, dev_res_hc_slices[u]);
+    }
+};
+
+struct gemma4_rolling_adapter final : llama_rolling_adapter {
+    const llama_model_gemma4 * gemma4_model;
+    llama_kv_cache_iswa_context * mctx_iswa;
+    int32_t n_layer;
+    int64_t n_embd;
+    int64_t n_embd_ple;
+    bool has_ple;
+
+    std::vector<gemma4_rolling_ubatch_snapshot> snaps;
+    ggml_context_ptr ctx_dev_res;
+    ggml_backend_buffer_ptr buf_dev_res;
+    ggml_context_ptr ctx_dev_snap;
+    ggml_backend_buffer_ptr buf_dev_snap;
+    std::vector<ggml_tensor *> dev_res_slices;
+    std::vector<ggml_tensor *> dev_ple_slices;
+    std::vector<std::vector<float>> host_res;
+    bool gpu_res = false;
+
+    gemma4_rolling_adapter(const llama_model_gemma4 * m, llama_kv_cache_iswa_context * mc) :
+        gemma4_model(m),
+        mctx_iswa(mc),
+        n_layer(m->hparams.n_layer()),
+        n_embd(m->hparams.n_embd),
+        n_embd_ple(m->hparams.n_embd_per_layer),
+        has_ple(m->per_layer_tok_embd != nullptr) {
+    }
+
+    const char * name() const override { return "gemma4"; }
+
+    void begin_chunk() override {
+        snaps.clear();
+        buf_dev_snap.reset();
+        ctx_dev_snap.reset();
+        buf_dev_res.reset();
+        ctx_dev_res.reset();
+        dev_res_slices.clear();
+        dev_ple_slices.clear();
+        host_res.clear();
+        gpu_res = false;
+    }
+
+    void capture_snapshot(const llm_graph_params & gparams) override {
+        gemma4_rolling_ubatch_snapshot snap;
+        gemma4_model->capture_rolling_snapshot(gparams, snap);
+        snaps.push_back(std::move(snap));
+    }
+
+    size_t n_ubatches() const override { return snaps.size(); }
+    const llama_ubatch & ubatch_at(size_t u) const override { return snaps[u].ubatch; }
+    int32_t n_outputs_at(size_t u) const override { return snaps[u].n_outputs; }
+
+    bool alloc_chunk_state(uint32_t chunk_tokens, ggml_backend_t compute_backend, bool want_gpu_res, bool & use_gpu_res) override {
+        dev_res_slices.assign(snaps.size(), nullptr);
+        dev_ple_slices.assign(snaps.size(), nullptr);
+        gpu_res = false;
+        if (want_gpu_res && compute_backend != nullptr) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+            size_t free_vram = 0, total_vram = 0;
+            ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+            const size_t res_bytes = (size_t) chunk_tokens * n_embd * sizeof(float);
+            const size_t ple_bytes = has_ple ? (size_t) chunk_tokens * n_embd_ple * n_layer * sizeof(float) : 0;
+            if (free_vram >= res_bytes + ple_bytes + 256ull * 1024 * 1024) {
+                const size_t n_tensors = (1 + snaps.size()) * (has_ple ? 2 : 1);
+                ggml_init_params p = { n_tensors * ggml_tensor_overhead(), nullptr, true };
+                ctx_dev_res.reset(ggml_init(p));
+                if (ctx_dev_res) {
+                    ggml_tensor * base = ggml_new_tensor_2d(ctx_dev_res.get(), GGML_TYPE_F32, n_embd, chunk_tokens);
+                    ggml_set_name(base, "rolling_res_dev");
+                    ggml_tensor * ple_base = nullptr;
+                    if (has_ple) {
+                        ple_base = ggml_new_tensor_3d(ctx_dev_res.get(), GGML_TYPE_F32, n_embd_ple, chunk_tokens, n_layer);
+                        ggml_set_name(ple_base, "rolling_ple_dev");
+                    }
+                    buf_dev_res.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                            ctx_dev_res.get(), ggml_backend_dev_buffer_type(dev)));
+                    if (buf_dev_res) {
+                        int64_t tok_off = 0;
+                        for (size_t u = 0; u < snaps.size(); ++u) {
+                            const int64_t nt = snaps[u].ubatch.n_tokens;
+                            dev_res_slices[u] = ggml_view_2d(ctx_dev_res.get(), base,
+                                    n_embd, nt, base->nb[1], (size_t) tok_off * base->nb[1]);
+                            if (has_ple) {
+                                dev_ple_slices[u] = ggml_view_3d(ctx_dev_res.get(), ple_base,
+                                        n_embd_ple, nt, n_layer, ple_base->nb[1], ple_base->nb[2], (size_t) tok_off * ple_base->nb[1]);
+                            }
+                            tok_off += nt;
+                        }
+                        gpu_res = true;
+                    } else {
+                        ctx_dev_res.reset();
+                    }
+                }
+            }
+        }
+        if (gpu_res && compute_backend != nullptr && !snaps.empty()) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+            const auto * mctx_base = mctx_iswa->get_base();
+            const auto * mctx_swa  = mctx_iswa->get_swa();
+            const auto & hparams   = gemma4_model->hparams;
+            const size_t n_snap_tensors = snaps.size() * 13;
+            ggml_init_params sp = { n_snap_tensors * ggml_tensor_overhead(), nullptr, true };
+            ctx_dev_snap.reset(ggml_init(sp));
+            if (ctx_dev_snap) {
+                for (auto & s : snaps) {
+                    const int64_t nt = s.ubatch.n_tokens;
+                    if (!s.pos_bytes.empty()) {
+                        s.dev_pos = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32,
+                                nt * hparams.n_pos_per_embd());
+                    }
+                    if (!s.base_k_idxs.empty()) {
+                        s.dev_base_k_idxs = mctx_base->build_input_k_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_base_k_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.base_v_idxs.empty()) {
+                        s.dev_base_v_idxs = mctx_base->build_input_v_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_base_v_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.base_kq_mask_raw.empty()) {
+                        s.dev_base_kq_mask_raw = ggml_new_tensor_4d(ctx_dev_snap.get(), s.mask_type,
+                                s.base_mask_ne[0], s.base_mask_ne[1], s.base_mask_ne[2], s.base_mask_ne[3]);
+                    }
+                    if (!s.base_kq_mask_rows.empty()) {
+                        s.dev_base_kq_mask_rows = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32,
+                                s.base_rows_ne[0], s.base_rows_ne[1]);
+                    }
+                    if (!s.swa_k_idxs.empty()) {
+                        s.dev_swa_k_idxs = mctx_swa->build_input_k_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_swa_k_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.swa_v_idxs.empty()) {
+                        s.dev_swa_v_idxs = mctx_swa->build_input_v_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_swa_v_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.swa_kq_mask_raw.empty()) {
+                        s.dev_swa_kq_mask_raw = ggml_new_tensor_4d(ctx_dev_snap.get(), s.mask_type,
+                                s.swa_mask_ne[0], s.swa_mask_ne[1], s.swa_mask_ne[2], s.swa_mask_ne[3]);
+                    }
+                    if (!s.swa_kq_mask_rows.empty()) {
+                        s.dev_swa_kq_mask_rows = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32,
+                                s.swa_rows_ne[0], s.swa_rows_ne[1]);
+                    }
+                    if (s.prune_shared && s.n_rows_pruned > 0) {
+                        if (!s.prune_ids.empty()) {
+                            s.dev_prune_ids = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, s.n_rows_pruned);
+                        }
+                        if (!s.prune_keep.empty()) {
+                            s.dev_prune_keep = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, s.n_outputs);
+                        }
+                        if (!s.prune_mask_base.empty()) {
+                            s.dev_prune_mask_base = ggml_new_tensor_4d(ctx_dev_snap.get(), s.mask_type,
+                                    s.prune_base_ne0, s.n_slice_outputs, 1, s.n_slices);
+                        }
+                        if (!s.prune_mask_swa.empty()) {
+                            s.dev_prune_mask_swa = ggml_new_tensor_4d(ctx_dev_snap.get(), s.mask_type,
+                                    s.prune_swa_ne0, s.n_slice_outputs, 1, s.n_slices);
+                        }
+                    }
+                }
+                buf_dev_snap.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                        ctx_dev_snap.get(), ggml_backend_dev_buffer_type(dev)));
+                if (buf_dev_snap) {
+                    auto upload = [](ggml_tensor * t, const std::vector<uint8_t> & buf) {
+                        if (t && !buf.empty()) {
+                            ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+                        }
+                    };
+                    for (auto & s : snaps) {
+                        upload(s.dev_pos,               s.pos_bytes);
+                        upload(s.dev_base_k_idxs,       s.base_k_idxs);
+                        upload(s.dev_base_v_idxs,       s.base_v_idxs);
+                        upload(s.dev_base_kq_mask_raw,  s.base_kq_mask_raw);
+                        upload(s.dev_base_kq_mask_rows, s.base_kq_mask_rows);
+                        upload(s.dev_swa_k_idxs,        s.swa_k_idxs);
+                        upload(s.dev_swa_v_idxs,        s.swa_v_idxs);
+                        upload(s.dev_swa_kq_mask_raw,   s.swa_kq_mask_raw);
+                        upload(s.dev_swa_kq_mask_rows,  s.swa_kq_mask_rows);
+                        upload(s.dev_prune_ids,         s.prune_ids);
+                        upload(s.dev_prune_keep,        s.prune_keep);
+                        upload(s.dev_prune_mask_base,   s.prune_mask_base);
+                        upload(s.dev_prune_mask_swa,    s.prune_mask_swa);
+                    }
+                } else {
+                    ctx_dev_snap.reset();
+                    for (auto & s : snaps) {
+                        s.dev_pos = s.dev_base_k_idxs = s.dev_base_v_idxs = nullptr;
+                        s.dev_base_kq_mask_raw = s.dev_base_kq_mask_rows = nullptr;
+                        s.dev_swa_k_idxs = s.dev_swa_v_idxs = nullptr;
+                        s.dev_swa_kq_mask_raw = s.dev_swa_kq_mask_rows = nullptr;
+                        s.dev_prune_ids = s.dev_prune_keep = nullptr;
+                        s.dev_prune_mask_base = s.dev_prune_mask_swa = nullptr;
+                    }
+                }
+            }
+        }
+        if (has_ple && !gpu_res) {
+            return false;
+        }
+        if (!gpu_res) {
+            host_res.resize(snaps.size());
+            for (size_t u = 0; u < snaps.size(); ++u) {
+                host_res[u].resize((size_t) snaps[u].ubatch.n_tokens * n_embd);
+            }
+        }
+        use_gpu_res = gpu_res;
+        return true;
+    }
+
+    void sync_host_state_out(size_t u, ggml_tensor * t_out, ggml_backend_sched_t sched) override {
+        GGML_ASSERT(t_out != nullptr && ggml_is_contiguous(t_out));
+        ggml_backend_t backend_out = ggml_backend_sched_get_tensor_backend(sched, t_out);
+        GGML_ASSERT(backend_out != nullptr);
+        ggml_backend_tensor_get_async(backend_out, t_out, host_res[u].data(), 0, host_res[u].size() * sizeof(float));
+        ggml_backend_synchronize(backend_out);
+    }
+
+    void apply_rolling_state(size_t u_base, size_t u) override {
+        const auto & snap = snaps[u];
+        mctx_iswa->set_rolling_state(u_base + u, snap.base_n_kv, snap.base_n_kv_rows, snap.swa_n_kv, snap.swa_n_kv_rows);
+    }
+
+    void clear_rolling_state() override {
+        mctx_iswa->clear_rolling_state();
+    }
+
+    ggml_cgraph * build_embed(size_t u, const llm_graph_params & gparams) override {
+        return gemma4_model->build_rolling_embed(gparams, dev_res_slices[u], dev_ple_slices[u]);
+    }
+
+    ggml_cgraph * build_layer(size_t u, int32_t il, const llm_graph_params & gparams) override {
+        const float * host_ptr = gpu_res ? nullptr : host_res[u].data();
+        return gemma4_model->build_rolling_layer(gparams, il, snaps[u], host_ptr, dev_res_slices[u], dev_ple_slices[u]);
+    }
+
+    ggml_cgraph * build_head(size_t u, const llm_graph_params & gparams) override {
+        const float * host_ptr = gpu_res ? nullptr : host_res[u].data();
+        return gemma4_model->build_rolling_head(gparams, snaps[u], host_ptr, dev_res_slices[u]);
+    }
+};
+
+struct inkling2_loop_rolling_adapter final : llama_rolling_adapter {
+    struct layer_plan {
+        int  ip            = 0;
+        int  visit         = 0;
+        bool has_loop      = false;
+        int  s_cur_in      = -1;
+        int  s_cur_out     = -1;
+        int  s_block_out   = -1;
+        int  s_bank_out_in = -1;
+        std::vector<int> blocks_in;
+        std::vector<int> bank_in;
+    };
+
+    const llama_model_inkling2_loop * inkling_model;
+    llama_memory_hybrid_iswa_context * mctx_hyb;
+    int64_t n_embd;
+    int     n_pool_slots = 0;
+
+    std::vector<int32_t>    order;
+    std::vector<layer_plan> plans;
+    int                     final_cur_slot = 0;
+    std::vector<int>        final_blocks;
+
+    std::vector<inkling2_rolling_ubatch_snapshot> snaps;
+    ggml_context_ptr ctx_dev_pool;
+    ggml_backend_buffer_ptr buf_dev_pool;
+    ggml_context_ptr ctx_dev_snap;
+    ggml_backend_buffer_ptr buf_dev_snap;
+    // [u][slot] -> [n_embd, n_tokens] view
+    std::vector<std::vector<ggml_tensor *>> dev_slots;
+    // [u][slot] -> n_tokens * n_embd floats (host fallback)
+    std::vector<std::vector<std::vector<float>>> host_slots;
+    bool gpu_res = false;
+    int  last_out_slot = 0;
+
+    inkling2_loop_rolling_adapter(const llama_model_inkling2_loop * m, llama_memory_hybrid_iswa_context * mc) :
+        inkling_model(m),
+        mctx_hyb(mc),
+        n_embd(m->hparams.n_embd) {
+        const int n_layer    = m->hparams.n_layer();
+        const int n_phys     = m->n_phys;
+        const int start      = (int) m->core_start;
+        const int end        = (int) m->core_end;
+        const int n_passes   = (int) m->n_passes;
+        const int block_size = (int) m->hparams.attn_res_block_size;
+
+        const int n_prelude_blocks  = start / block_size;
+        const int n_core_blocks     = (end - start) / block_size;
+        const int n_epilogue_blocks = (n_phys - end) / block_size;
+
+        const int s_cur_0        = 0;
+        const int s_cur_1        = 1;
+        const int s_prelude      = 2;
+        const int s_bank_out_0   = 3;
+        const int s_bank_out_1   = 4;
+        const int s_prelude_base = 5;
+        const int s_core_base[2] = {
+            s_prelude_base + n_prelude_blocks,
+            s_prelude_base + n_prelude_blocks + n_core_blocks
+        };
+        const int s_epilogue_base = s_core_base[1] + n_core_blocks;
+        n_pool_slots = s_epilogue_base + n_epilogue_blocks;
+
+        order.reserve(n_layer);
+        plans.resize(n_layer);
+
+        int visit = 0;
+        int cur_slot = s_cur_0;
+        std::vector<int> blocks;
+
+        auto next_ping = [&](int in_slot) {
+            return in_slot == s_cur_0 ? s_cur_1 : s_cur_0;
+        };
+
+        for (int il = 0; il < start; ++il) {
+            order.push_back(il);
+            auto & p = plans[il];
+            p.ip        = il;
+            p.visit     = visit++;
+            p.has_loop  = false;
+            p.s_cur_in  = cur_slot;
+            p.s_cur_out = (il == start - 1) ? s_prelude : next_ping(cur_slot);
+            p.blocks_in = blocks;
+            if (il % block_size == 0) {
+                p.s_block_out = s_prelude_base + il / block_size;
+                blocks.push_back(p.s_block_out);
+            }
+            cur_slot = p.s_cur_out;
+        }
+
+        const std::vector<int> prelude_blocks = blocks;
+        int prev_bank_out_slot = -1;
+        std::vector<int> prev_bank;
+
+        for (int pass = 0; pass < n_passes; ++pass) {
+            if (pass > 0) {
+                prev_bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+                prev_bank_out_slot = cur_slot;
+                cur_slot = s_prelude;
+                blocks   = prelude_blocks;
+            }
+            const int bank_idx = pass & 1;
+            for (int ip = start; ip < end; ++ip) {
+                const int il = pass == 0 ? ip : n_phys + (pass - 1) * (end - start) + (ip - start);
+                order.push_back(il);
+                auto & p = plans[il];
+                p.ip        = ip;
+                p.visit     = visit++;
+                p.has_loop  = pass > 0;
+                p.s_cur_in  = cur_slot;
+                if (ip == end - 1 && pass < n_passes - 1) {
+                    p.s_cur_out = bank_idx == 0 ? s_bank_out_0 : s_bank_out_1;
+                } else {
+                    p.s_cur_out = next_ping(cur_slot);
+                }
+                p.blocks_in = blocks;
+                if (p.has_loop) {
+                    p.bank_in       = prev_bank;
+                    p.s_bank_out_in = prev_bank_out_slot;
+                }
+                if (ip % block_size == 0) {
+                    p.s_block_out = s_core_base[bank_idx] + (ip - start) / block_size;
+                    blocks.push_back(p.s_block_out);
+                }
+                cur_slot = p.s_cur_out;
+            }
+        }
+
+        for (int il = end; il < n_phys; ++il) {
+            order.push_back(il);
+            auto & p = plans[il];
+            p.ip        = il;
+            p.visit     = visit++;
+            p.has_loop  = false;
+            p.s_cur_in  = cur_slot;
+            p.s_cur_out = next_ping(cur_slot);
+            p.blocks_in = blocks;
+            if (il % block_size == 0) {
+                p.s_block_out = s_epilogue_base + (il - end) / block_size;
+                blocks.push_back(p.s_block_out);
+            }
+            cur_slot = p.s_cur_out;
+        }
+
+        GGML_ASSERT(visit == n_layer);
+        final_cur_slot = cur_slot;
+        final_blocks   = blocks;
+    }
+
+    const char * name() const override { return "inkling2_loop"; }
+    uint32_t default_super_chunk() const override { return 2048; }
+    const std::vector<int32_t> * visit_order() const override { return &order; }
+
+    void begin_chunk() override {
+        snaps.clear();
+        buf_dev_snap.reset();
+        ctx_dev_snap.reset();
+        buf_dev_pool.reset();
+        ctx_dev_pool.reset();
+        dev_slots.clear();
+        host_slots.clear();
+        gpu_res = false;
+    }
+
+    void capture_snapshot(const llm_graph_params & gparams) override {
+        inkling2_rolling_ubatch_snapshot snap;
+        inkling_model->capture_rolling_snapshot(gparams, snap);
+        snaps.push_back(std::move(snap));
+    }
+
+    size_t n_ubatches() const override { return snaps.size(); }
+    const llama_ubatch & ubatch_at(size_t u) const override { return snaps[u].ubatch; }
+    int32_t n_outputs_at(size_t u) const override { return snaps[u].n_outputs; }
+
+    bool alloc_chunk_state(uint32_t chunk_tokens, ggml_backend_t compute_backend, bool want_gpu_res, bool & use_gpu_res) override {
+        dev_slots.assign(snaps.size(), std::vector<ggml_tensor *>(n_pool_slots, nullptr));
+        gpu_res = false;
+        if (want_gpu_res && compute_backend != nullptr) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+            size_t free_vram = 0, total_vram = 0;
+            ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+            const size_t pool_bytes = (size_t) chunk_tokens * n_embd * n_pool_slots * sizeof(float);
+            if (free_vram >= pool_bytes + 256ull * 1024 * 1024) {
+                const size_t n_tensors = 1 + snaps.size() * (size_t) n_pool_slots;
+                ggml_init_params p = { n_tensors * ggml_tensor_overhead(), nullptr, true };
+                ctx_dev_pool.reset(ggml_init(p));
+                if (ctx_dev_pool) {
+                    ggml_tensor * base = ggml_new_tensor_3d(ctx_dev_pool.get(), GGML_TYPE_F32, n_embd, chunk_tokens, n_pool_slots);
+                    ggml_set_name(base, "rolling_inkling2_pool");
+                    buf_dev_pool.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                            ctx_dev_pool.get(), ggml_backend_dev_buffer_type(dev)));
+                    if (buf_dev_pool) {
+                        int64_t tok_off = 0;
+                        for (size_t u = 0; u < snaps.size(); ++u) {
+                            const int64_t nt = snaps[u].ubatch.n_tokens;
+                            for (int s = 0; s < n_pool_slots; ++s) {
+                                dev_slots[u][s] = ggml_view_2d(ctx_dev_pool.get(), base,
+                                        n_embd, nt, base->nb[1],
+                                        (size_t) s * base->nb[2] + (size_t) tok_off * base->nb[1]);
+                            }
+                            tok_off += nt;
+                        }
+                        gpu_res = true;
+                    } else {
+                        ctx_dev_pool.reset();
+                    }
+                }
+            }
+        }
+        if (gpu_res && compute_backend != nullptr) {
+            // pre-upload per-ubatch snapshot inputs (masks, rel_pos, k/v idxs, rs state, pos) once per chunk
+            ggml_backend_dev_t dev = ggml_backend_get_device(compute_backend);
+            const auto * mctx_iswa = mctx_hyb->get_attn();
+            const auto * mctx_base = mctx_iswa->get_base();
+            const auto * mctx_swa  = mctx_iswa->get_swa();
+            const size_t n_snap_tensors = snaps.size() * 12;
+            ggml_init_params sp = { n_snap_tensors * ggml_tensor_overhead(), nullptr, true };
+            ctx_dev_snap.reset(ggml_init(sp));
+            if (ctx_dev_snap) {
+                for (auto & s : snaps) {
+                    const int64_t nt = s.ubatch.n_tokens;
+                    if (s.ubatch.pos != nullptr && nt > 0) {
+                        s.dev_pos = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, nt);
+                    }
+                    if (!s.base_k_idxs.empty()) {
+                        s.dev_base_k_idxs = mctx_base->build_input_k_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_base_k_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.base_v_idxs.empty()) {
+                        s.dev_base_v_idxs = mctx_base->build_input_v_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_base_v_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.base_kq_mask_raw.empty()) {
+                        s.dev_base_kq_mask = ggml_new_tensor_4d(ctx_dev_snap.get(), s.mask_type,
+                                s.base_mask_ne[0], s.base_mask_ne[1], s.base_mask_ne[2], s.base_mask_ne[3]);
+                    }
+                    if (!s.swa_k_idxs.empty()) {
+                        s.dev_swa_k_idxs = mctx_swa->build_input_k_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_swa_k_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.swa_v_idxs.empty()) {
+                        s.dev_swa_v_idxs = mctx_swa->build_input_v_idxs(ctx_dev_snap.get(), s.ubatch);
+                        s.dev_swa_v_idxs->flags &= ~GGML_TENSOR_FLAG_INPUT;
+                    }
+                    if (!s.swa_kq_mask_raw.empty()) {
+                        s.dev_swa_kq_mask = ggml_new_tensor_4d(ctx_dev_snap.get(), s.mask_type,
+                                s.swa_mask_ne[0], s.swa_mask_ne[1], s.swa_mask_ne[2], s.swa_mask_ne[3]);
+                    }
+                    if (!s.rel_pos.empty()) {
+                        s.dev_rel_pos = s.use_1d_rel_pos
+                            ? ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, (int64_t) s.base_n_kv + nt)
+                            : ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32, (int64_t) s.base_n_kv, nt);
+                    }
+                    if (!s.rel_pos_swa.empty()) {
+                        s.dev_rel_pos_swa = s.use_1d_rel_pos
+                            ? ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, (int64_t) s.swa_n_kv + nt)
+                            : ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32, (int64_t) s.swa_n_kv, nt);
+                    }
+                    if (!s.rs_s_copy.empty()) {
+                        s.dev_rs_s_copy = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, s.recr_st.n_rs);
+                    }
+                    if (s.has_rep) {
+                        if (!s.rs_rep_n.empty()) {
+                            s.dev_rs_rep_n = ggml_new_tensor_1d(ctx_dev_snap.get(), GGML_TYPE_I32, s.ubatch.n_seqs);
+                        }
+                        if (!s.rs_rep_cols.empty()) {
+                            s.dev_rs_rep_cols = ggml_new_tensor_2d(ctx_dev_snap.get(), GGML_TYPE_I32, s.rs_n_conv, s.ubatch.n_seqs);
+                        }
+                    }
+                }
+                buf_dev_snap.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                        ctx_dev_snap.get(), ggml_backend_dev_buffer_type(dev)));
+                if (buf_dev_snap) {
+                    auto upload = [](ggml_tensor * t, const void * data, size_t nb) {
+                        if (t && data && nb > 0) {
+                            ggml_backend_tensor_set(t, data, 0, nb);
+                        }
+                    };
+                    for (auto & s : snaps) {
+                        upload(s.dev_pos,          s.ubatch.pos, (size_t) s.ubatch.n_tokens * sizeof(int32_t));
+                        upload(s.dev_base_k_idxs,  s.base_k_idxs.data(),      s.base_k_idxs.size());
+                        upload(s.dev_base_v_idxs,  s.base_v_idxs.data(),      s.base_v_idxs.size());
+                        upload(s.dev_base_kq_mask, s.base_kq_mask_raw.data(), s.base_kq_mask_raw.size());
+                        upload(s.dev_swa_k_idxs,   s.swa_k_idxs.data(),       s.swa_k_idxs.size());
+                        upload(s.dev_swa_v_idxs,   s.swa_v_idxs.data(),       s.swa_v_idxs.size());
+                        upload(s.dev_swa_kq_mask,  s.swa_kq_mask_raw.data(),  s.swa_kq_mask_raw.size());
+                        upload(s.dev_rel_pos,      s.rel_pos.data(),          s.rel_pos.size());
+                        upload(s.dev_rel_pos_swa,  s.rel_pos_swa.data(),      s.rel_pos_swa.size());
+                        upload(s.dev_rs_s_copy,    s.rs_s_copy.data(),        s.rs_s_copy.size());
+                        upload(s.dev_rs_rep_n,     s.rs_rep_n.data(),         s.rs_rep_n.size());
+                        upload(s.dev_rs_rep_cols,  s.rs_rep_cols.data(),      s.rs_rep_cols.size());
+                    }
+                } else {
+                    ctx_dev_snap.reset();
+                    for (auto & s : snaps) {
+                        s.dev_pos = s.dev_base_k_idxs = s.dev_base_v_idxs = s.dev_base_kq_mask = nullptr;
+                        s.dev_swa_k_idxs = s.dev_swa_v_idxs = s.dev_swa_kq_mask = nullptr;
+                        s.dev_rel_pos = s.dev_rel_pos_swa = nullptr;
+                        s.dev_rs_s_copy = s.dev_rs_rep_n = s.dev_rs_rep_cols = nullptr;
+                    }
+                }
+            }
+        }
+        if (!gpu_res) {
+            host_slots.resize(snaps.size());
+            for (size_t u = 0; u < snaps.size(); ++u) {
+                host_slots[u].resize(n_pool_slots);
+                const size_t n_floats = (size_t) snaps[u].ubatch.n_tokens * n_embd;
+                for (int s = 0; s < n_pool_slots; ++s) {
+                    host_slots[u][s].resize(n_floats);
+                }
+            }
+        }
+        use_gpu_res = gpu_res;
+        return true;
+    }
+
+    void sync_host_state_out(size_t u, ggml_tensor * t_out, ggml_backend_sched_t sched) override {
+        GGML_ASSERT(t_out != nullptr && ggml_is_contiguous(t_out));
+        ggml_backend_t backend_out = ggml_backend_sched_get_tensor_backend(sched, t_out);
+        GGML_ASSERT(backend_out != nullptr);
+        auto & dst = host_slots[u][last_out_slot];
+        ggml_backend_tensor_get_async(backend_out, t_out, dst.data(), 0, dst.size() * sizeof(float));
+        ggml_backend_synchronize(backend_out);
+    }
+
+    void apply_rolling_state(size_t u_base, size_t u) override {
+        const auto & snap = snaps[u];
+        mctx_hyb->set_rolling_state(
+                u_base + u,
+                snap.base_n_kv, snap.base_n_kv_rows,
+                snap.swa_n_kv,  snap.swa_n_kv_rows,
+                snap.recr_st);
+    }
+
+    void clear_rolling_state() override {
+        mctx_hyb->clear_rolling_state();
+    }
+
+    ggml_cgraph * build_embed(size_t u, const llm_graph_params & gparams) override {
+        last_out_slot = 0;
+        return inkling_model->build_rolling_embed(gparams, gpu_res ? dev_slots[u][0] : nullptr);
+    }
+
+    ggml_cgraph * build_layer(size_t u, int32_t il, const llm_graph_params & gparams) override {
+        const auto & p = plans[il];
+        last_out_slot = p.s_cur_out;
+
+        inkling2_rolling_layer_io io;
+        io.il       = il;
+        io.ip       = p.ip;
+        io.visit    = p.visit;
+        io.has_loop = p.has_loop;
+
+        if (gpu_res) {
+            io.dev_cur_in    = dev_slots[u][p.s_cur_in];
+            io.dev_cur_out   = dev_slots[u][p.s_cur_out];
+            io.dev_block_out = p.s_block_out >= 0 ? dev_slots[u][p.s_block_out] : nullptr;
+            io.dev_blocks_in.reserve(p.blocks_in.size());
+            for (int s : p.blocks_in) {
+                io.dev_blocks_in.push_back(dev_slots[u][s]);
+            }
+            if (p.has_loop) {
+                io.dev_bank_out_in = dev_slots[u][p.s_bank_out_in];
+                io.dev_bank_in.reserve(p.bank_in.size());
+                for (int s : p.bank_in) {
+                    io.dev_bank_in.push_back(dev_slots[u][s]);
+                }
+            }
+        } else {
+            if (p.s_block_out >= 0) {
+                host_slots[u][p.s_block_out] = host_slots[u][p.s_cur_in];
+            }
+            io.host_cur_in = host_slots[u][p.s_cur_in].data();
+            io.host_blocks_in.reserve(p.blocks_in.size());
+            for (int s : p.blocks_in) {
+                io.host_blocks_in.push_back(host_slots[u][s].data());
+            }
+            if (p.has_loop) {
+                io.host_bank_out_in = host_slots[u][p.s_bank_out_in].data();
+                io.host_bank_in.reserve(p.bank_in.size());
+                for (int s : p.bank_in) {
+                    io.host_bank_in.push_back(host_slots[u][s].data());
+                }
+            }
+        }
+
+        return inkling_model->build_rolling_layer(gparams, io, snaps[u]);
+    }
+
+    ggml_cgraph * build_head(size_t u, const llm_graph_params & gparams) override {
+        std::vector<ggml_tensor *> dev_blocks;
+        std::vector<const float *> host_blocks;
+        if (gpu_res) {
+            dev_blocks.reserve(final_blocks.size());
+            for (int s : final_blocks) {
+                dev_blocks.push_back(dev_slots[u][s]);
+            }
+            return inkling_model->build_rolling_head(gparams, snaps[u],
+                    dev_slots[u][final_cur_slot], nullptr, dev_blocks, host_blocks);
+        }
+        host_blocks.reserve(final_blocks.size());
+        for (int s : final_blocks) {
+            host_blocks.push_back(host_slots[u][s].data());
+        }
+        return inkling_model->build_rolling_head(gparams, snaps[u],
+                nullptr, host_slots[u][final_cur_slot].data(), dev_blocks, host_blocks);
+    }
+};
+
+} // namespace
+
+int llama_context::decode_rolling(
+        llama_memory_context_i * mctx,
+        uint32_t n_tokens_all,
+        uint32_t n_outputs_all,
+        bool write_h_nextn) {
+    std::unique_ptr<llama_rolling_adapter> adapter;
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        const auto * m = dynamic_cast<const llama_model_qwen4exp *>(&model);
+        auto * mc = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx);
+        GGML_ASSERT(m != nullptr && mc != nullptr);
+        adapter = std::make_unique<qwen4exp_rolling_adapter>(m, mc);
+    } else if (model.arch == LLM_ARCH_GEMMA4) {
+        const auto * m = dynamic_cast<const llama_model_gemma4 *>(&model);
+        auto * mc = dynamic_cast<llama_kv_cache_iswa_context *>(mctx);
+        GGML_ASSERT(m != nullptr && mc != nullptr);
+        adapter = std::make_unique<gemma4_rolling_adapter>(m, mc);
+    } else if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        const auto * m = dynamic_cast<const llama_model_inkling2_loop *>(&model);
+        auto * mc = dynamic_cast<llama_memory_hybrid_iswa_context *>(mctx);
+        GGML_ASSERT(m != nullptr && mc != nullptr);
+        adapter = std::make_unique<inkling2_loop_rolling_adapter>(m, mc);
+    } else {
+        GGML_ABORT("unsupported rolling prefill architecture");
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+    const bool debug = []() {
+        const char * e = std::getenv("LLAMA_ROLLING_PREFILL_DEBUG");
+        return e != nullptr && e[0] == '1';
+    }();
+    const uint32_t super_chunk_max = [&]() {
+        if (const char * e = std::getenv("LLAMA_ROLLING_SUPER_CHUNK"); e != nullptr && e[0] != '\0') {
+            const long v = std::strtol(e, nullptr, 10);
+            return v > 0 ? (uint32_t) v : 0u;
+        }
+        return adapter->default_super_chunk();
+    }();
+    const bool want_gpu_res = []() {
+        const char * gr_env = std::getenv("LLAMA_ROLLING_GPU_RESIDUAL");
+        return gr_env == nullptr || gr_env[0] != '0';
+    }();
+
+    const int     n_layer      = model.hparams.n_layer();
+    const int64_t n_vocab      = model.vocab.n_tokens();
+    const bool    has_samplers = !sampling.samplers.empty();
+    ggml_backend_t compute_backend = rolling_prefill->get_primary_backend();
+
+    std::vector<int32_t> default_order;
+    const std::vector<int32_t> * visit_order = adapter->visit_order();
+    if (visit_order == nullptr || visit_order->empty()) {
+        default_order.resize(n_layer);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            default_order[il] = il;
+        }
+    }
+    const std::vector<int32_t> & layer_order = (visit_order != nullptr && !visit_order->empty()) ? *visit_order : default_order;
+
+    llama_pos pos_min[LLAMA_MAX_SEQ];
+    for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        pos_min[s] = std::numeric_limits<llama_pos>::max();
+    }
+
+    int64_t n_outputs_prev = 0;
+    int64_t n_tokens_prev  = 0;
+    size_t  u_base         = 0;
+    bool    has_more       = true;
+    size_t  n_chunks       = 0;
+    size_t  total_ubatches = 0;
+    bool    any_gpu_res    = false;
+
+    int64_t t_snap_us    = 0;
+    int64_t t_backup_us  = 0;
+    int64_t t_embed_us   = 0;
+    int64_t t_layers_us  = 0;
+    int64_t t_wait_us    = 0;
+    int64_t t_alloc_us   = 0;
+    int64_t t_compute_us = 0;
+    int64_t t_head_us    = 0;
+    int64_t t_restore_us = 0;
+
+    auto * res = get_gf_res_prev();
+    auto rollback_and_fail = [&](ggml_status status) -> int {
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                continue;
+            }
+            LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+            memory->seq_rm(s, pos_min[s], -1);
+        }
+        switch (status) {
+            case GGML_STATUS_ABORTED:      return  2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            case GGML_STATUS_FAILED:       return -3;
+            case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+        }
+        return -3;
+    };
+
+    auto run_stage = [&](const llama_ubatch & ubatch, ggml_cgraph * gf, ggml_status & status, bool track_layers) -> bool {
+        if (!gf) {
+            status = GGML_STATUS_FAILED;
+            return false;
+        }
+        const int64_t t0 = track_layers ? ggml_time_us() : 0;
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            status = GGML_STATUS_ALLOC_FAILED;
+            return false;
+        }
+        res->set_inputs(&ubatch);
+        const int64_t t1 = track_layers ? ggml_time_us() : 0;
+        status = graph_compute(gf, ubatch.n_tokens > 1);
+        const int64_t t2 = track_layers ? ggml_time_us() : 0;
+        if (track_layers) {
+            t_alloc_us   += (t1 - t0);
+            t_compute_us += (t2 - t1);
+        }
+        return status == GGML_STATUS_SUCCESS;
+    };
+
+    while (has_more) {
+        const int64_t tc_start = ggml_time_us();
+        adapter->begin_chunk();
+        uint32_t chunk_tokens = 0;
+
+        while (has_more) {
+            if (!mctx->apply()) {
+                LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+                return -3;
+            }
+            const auto & ubatch = mctx->get_ubatch();
+
+            int32_t n_outputs_new = 0;
+            if (n_outputs_all == n_tokens_all) {
+                n_outputs_new = ubatch.n_tokens;
+            } else {
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    n_outputs_new += (int32_t) (ubatch.output[i] != 0);
+                }
+            }
+            n_outputs = n_outputs_new;
+
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                const auto seq_id = ubatch.seq_id[i][0];
+                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+            }
+
+            const auto gparams = graph_params(nullptr, ubatch, mctx, LLM_GRAPH_TYPE_DEFAULT);
+            adapter->capture_snapshot(gparams);
+            chunk_tokens += ubatch.n_tokens;
+
+            has_more = mctx->next();
+            if (super_chunk_max > 0 && has_more && chunk_tokens >= super_chunk_max) {
+                break;
+            }
+        }
+
+        const size_t n_ub = adapter->n_ubatches();
+        n_chunks++;
+        total_ubatches += n_ub;
+
+        bool use_gpu_res = false;
+        if (!adapter->alloc_chunk_state(chunk_tokens, compute_backend, want_gpu_res, use_gpu_res)) {
+            return rollback_and_fail(GGML_STATUS_ALLOC_FAILED);
+        }
+        any_gpu_res = any_gpu_res || use_gpu_res;
+
+        struct rolling_guard {
+            llama_rolling_prefill * rp;
+            llama_rolling_adapter * ad;
+            ggml_backend_t cb;
+            llm_graph_result ** active;
+            bool engaged = true;
+            void cleanup() {
+                if (!engaged) {
+                    return;
+                }
+                engaged = false;
+                rp->set_active_slot(-1);
+                rp->end(cb);
+                ad->clear_rolling_state();
+                *active = nullptr;
+            }
+            ~rolling_guard() {
+                cleanup();
+            }
+        } guard { rolling_prefill.get(), adapter.get(), compute_backend, &gf_res_prev_active };
+
+        const int64_t tc_begin = ggml_time_us();
+        rolling_prefill->begin(visit_order);
+        rolling_prefill->set_active_slot(-1);
+
+        const int64_t tc_embed = ggml_time_us();
+
+        // Stage 0: embed across this chunk's ubatches (overlaps with initial layer uploads)
+        for (size_t u = 0; u < n_ub; ++u) {
+            const auto & ubatch = adapter->ubatch_at(u);
+            gf_res_prev_active = nullptr;
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            n_outputs = adapter->n_outputs_at(u);
+            const auto gparams = graph_params(res, ubatch, mctx, LLM_GRAPH_TYPE_DEFAULT);
+            ggml_cgraph * gf = adapter->build_embed(u, gparams);
+            ggml_status status;
+            if (!run_stage(ubatch, gf, status, false)) {
+                return rollback_and_fail(status);
+            }
+            if (!use_gpu_res) {
+                adapter->sync_host_state_out(u, res->get_embd(), sched.get());
+            }
+        }
+
+        const int64_t tc_layers = ggml_time_us();
+
+        // Stage 1: layer-major execution across this chunk's ubatches
+        for (int32_t il : layer_order) {
+            const int64_t tw0 = ggml_time_us();
+            rolling_prefill->wait_layer(compute_backend, il);
+            t_wait_us += (ggml_time_us() - tw0);
+            rolling_prefill->set_active_slot(rolling_prefill->get_slot_for_layer(il));
+
+            for (size_t u = 0; u < n_ub; ++u) {
+                const auto & ubatch = adapter->ubatch_at(u);
+                adapter->apply_rolling_state(u_base, u);
+
+                gf_res_prev_active = nullptr;
+                res->reset();
+                ggml_backend_sched_reset(sched.get());
+                ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                n_outputs = adapter->n_outputs_at(u);
+                const auto gparams = graph_params(res, ubatch, mctx, LLM_GRAPH_TYPE_DEFAULT);
+                ggml_cgraph * gf = adapter->build_layer(u, il, gparams);
+                ggml_status status;
+                if (!run_stage(ubatch, gf, status, true)) {
+                    return rollback_and_fail(status);
+                }
+                if (!use_gpu_res) {
+                    adapter->sync_host_state_out(u, res->get_embd(), sched.get());
+                }
+            }
+
+            rolling_prefill->release_layer(compute_backend, il);
+        }
+
+        const int64_t tc_head = ggml_time_us();
+
+        // Stage 2: head (t_h_nextn, LM head, sampling) + output extraction
+        rolling_prefill->start_restore(compute_backend);
+        rolling_prefill->set_active_slot(-1);
+
+        for (size_t u = 0; u < n_ub; ++u) {
+            const auto & ubatch = adapter->ubatch_at(u);
+            n_outputs = adapter->n_outputs_at(u);
+
+            const bool need_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+            const bool need_last_layer_inp = (size_t) n_layer < cparams.embeddings_layer_inp.size() &&
+                cparams.embeddings_layer_inp[n_layer] && cparams.embeddings_layer_inp_dev && layer_inp_dev != nullptr;
+            if (n_outputs == 0 && !need_nextn && !need_last_layer_inp) {
+                n_tokens_prev += ubatch.n_tokens;
+                continue;
+            }
+
+            adapter->apply_rolling_state(u_base, u);
+
+            gf_res_prev_active = nullptr;
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            const auto gparams = graph_params(res, ubatch, mctx, LLM_GRAPH_TYPE_DEFAULT);
+            ggml_cgraph * gf = adapter->build_head(u, gparams);
+            ggml_status status;
+            if (!run_stage(ubatch, gf, status, false)) {
+                return rollback_and_fail(status);
+            }
+
+            auto * t_logits  = res->get_logits();
+            auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+
+            if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                GGML_ASSERT(backend_res != nullptr);
+                GGML_ASSERT(logits.data != nullptr);
+
+                float * logits_out = logits.data + n_outputs_prev * n_vocab;
+                GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+                GGML_ASSERT((n_outputs_prev + n_outputs) * n_vocab <= (int64_t) logits.size);
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs * n_vocab * sizeof(float));
+            }
+
+            bool extract_all_idxs = false;
+            {
+                const bool masked    = cparams.embeddings_nextn_masked;
+                const int64_t n_rows = masked ? n_outputs      : (int64_t) ubatch.n_tokens;
+                const int64_t offset = masked ? n_outputs_prev : n_tokens_prev;
+
+                if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+                    ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                    GGML_ASSERT(backend_h != nullptr);
+
+                    const uint32_t n_embd_out = model.hparams.n_embd_out();
+                    float * embd_nextn_out = embd_nextn.data + offset * n_embd_out;
+
+                    GGML_ASSERT((offset + n_rows) * n_embd_out <= (int64_t) embd_nextn.size);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows * n_embd_out * sizeof(float));
+                    extract_all_idxs = extract_all_idxs || !masked;
+                }
+            }
+
+            if (extract_all_idxs) {
+                GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+                GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+                const auto & batch_idxs = ubatch.data->batch_idxs;
+                embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+            }
+
+            if (has_samplers) {
+                const auto stride = n_vocab;
+                copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+                copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            }
+
+            n_outputs_prev += n_outputs;
+            n_tokens_prev  += ubatch.n_tokens;
+        }
+
+        const int64_t tc_restore = ggml_time_us();
+        guard.cleanup();
+        const int64_t tc_end = ggml_time_us();
+
+        t_snap_us    += (tc_begin - tc_start);
+        t_backup_us  += (tc_embed - tc_begin);
+        t_embed_us   += (tc_layers - tc_embed);
+        t_layers_us  += (tc_head - tc_layers);
+        t_head_us    += (tc_restore - tc_head);
+        t_restore_us += (tc_end - tc_restore);
+
+        u_base += n_ub;
+    }
+
+    if (layer_inp_dev && ev_layer_inp_written) {
+        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+    }
+
+    if (debug) {
+        const int64_t t_end_us = ggml_time_us();
+        LLAMA_LOG_INFO("%s[%s]: n_tokens=%u chunks=%zu ubatches=%zu gpu_res=%d snap=%.1fms backup=%.1fms embed=%.1fms layers=%.1fms (wait=%.1fms alloc=%.1fms compute=%.1fms) head=%.1fms restore=%.1fms total=%.1fms (%.1f tok/s)\n",
+                __func__, adapter->name(), n_tokens_all, n_chunks, total_ubatches, any_gpu_res ? 1 : 0,
+                t_snap_us / 1000.0,
+                t_backup_us / 1000.0,
+                t_embed_us / 1000.0,
+                t_layers_us / 1000.0,
+                t_wait_us / 1000.0,
+                t_alloc_us / 1000.0,
+                t_compute_us / 1000.0,
+                t_head_us / 1000.0,
+                t_restore_us / 1000.0,
+                (t_end_us - t_start_us) / 1000.0,
+                n_tokens_all * 1e6 / std::max<int64_t>(1, t_end_us - t_start_us));
+    }
+
+    return 0;
+}
+
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2912,7 +4194,61 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    do {
+    auto should_use_rolling_prefill = [&]() -> bool {
+        const char * env = std::getenv("LLAMA_ROLLING_PREFILL");
+        if (env == nullptr || env[0] != '1') {
+            return false;
+        }
+        uint32_t min_tokens = 2 * cparams.n_ubatch;
+        if (const char * min_env = std::getenv("LLAMA_ROLLING_PREFILL_MIN_TOKENS"); min_env && min_env[0] != '\0') {
+            const long v = std::strtol(min_env, nullptr, 10);
+            if (v > 0) {
+                min_tokens = (uint32_t) v;
+            }
+        }
+        if (n_tokens_all < min_tokens) {
+            return false;
+        }
+        const bool arch_ok = model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        if (!arch_ok || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+            return false;
+        }
+        const bool has_layer_inp_extract = std::any_of(
+                cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
+        const bool layer_inp_unsupported = has_layer_inp_extract && (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr);
+        if (cparams.pooling_type != LLAMA_POOLING_TYPE_NONE ||
+                has_embd_row || has_state_row ||
+                layer_inp_unsupported || cparams.embeddings ||
+                (loras && !loras->empty())) {
+            return false;
+        }
+        if (model.arch == LLM_ARCH_QWEN4EXP && dynamic_cast<llama_memory_hybrid_idx_context *>(mctx.get()) == nullptr) {
+            return false;
+        }
+        if (model.arch == LLM_ARCH_GEMMA4 && dynamic_cast<llama_kv_cache_iswa_context *>(mctx.get()) == nullptr) {
+            return false;
+        }
+        if (model.arch == LLM_ARCH_INKLING2_LOOP && dynamic_cast<llama_memory_hybrid_iswa_context *>(mctx.get()) == nullptr) {
+            return false;
+        }
+        if (!rolling_prefill) {
+            rolling_prefill = std::make_unique<llama_rolling_prefill>(model, backend_ptrs, backend_buft, moe_cache.get());
+        }
+        if (!rolling_prefill->is_available()) {
+            return false;
+        }
+        return true;
+    };
+
+    if (should_use_rolling_prefill()) {
+        const int rc = decode_rolling(mctx.get(), n_tokens_all, n_outputs_all, write_h_nextn);
+        if (moe_cache && moe_cache->borrow_active()) {
+            moe_cache->borrow_invalidate();
+        }
+        if (rc != 0) {
+            return rc;
+        }
+    } else do {
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -3683,6 +5019,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.rolling_prefill =*/ rolling_prefill.get(),
     };
 }
 
@@ -3742,6 +5079,11 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+bool llama_context::sched_skip_split(struct ggml_cgraph * graph, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    return lctx->moe_cache && lctx->moe_cache->should_skip_split(graph);
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

@@ -713,14 +713,12 @@ static __device__ __forceinline__ void mmq_few_write_back(
                 if (i < nrows_x && j < ncols) {
                     if constexpr (has_ids) {
                         const int   e   = pair[2 + j]; // token*n_expert_used + slot
-                        const float val = type == GGML_TYPE_F8_E4M3 ? scale_x*sum[m][c][l] : sum[m][c][l];
+                        const float val = scale_x*sum[m][c][l];
                         dst[int64_t(e / ncols_dst)*stride_channel_dst + int64_t(e % ncols_dst)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(val);
                     } else if constexpr (type == GGML_TYPE_NVFP4) {
                         dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>((fp4 ? y_scale[j]*scale_x : scale_x)*sum[m][c][l]);
-                    } else if constexpr (type == GGML_TYPE_F8_E4M3) {
-                        dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(scale_x*sum[m][c][l]);
                     } else {
-                        dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(sum[m][c][l]);
+                        dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(scale_x*sum[m][c][l]);
                     }
                 }
             }
@@ -952,7 +950,7 @@ static __global__ void mul_mat_q_few(
         if constexpr (fp4) {
             y_scale += (int64_t(sample_dst)*nchannels + channel_dst)*ncg*MMQ_FEW_NCOLS;
         }
-    } else if constexpr (type == GGML_TYPE_F8_E4M3) {
+    } else {
         scale_x = x_scale ? x_scale[has_ids ? pair[0] : 0] : 1.0f;
     }
 
@@ -1527,9 +1525,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         return;
     }
 
-    // fusion: only the scale of an NVFP4 or F8_E4M3 src0
+    // fusion: scalar per-tensor or per-expert weight scale of src0
     const ggml_tensor * x_scale = fusion ? fusion->x_scale : nullptr;
-    GGML_ASSERT(!fusion || (((!ids && src0->type == GGML_TYPE_NVFP4) || src0->type == GGML_TYPE_F8_E4M3) &&
+    GGML_ASSERT(!fusion || ((ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3) &&
         !fusion->x_bias && !fusion->gate && !fusion->gate_bias && !fusion->gate_scale && !fusion->shared_up && !fusion->shared_gate && !fusion->shared_dst));
     GGML_ASSERT(!x_scale || (x_scale->type == GGML_TYPE_F32 &&
         (ids ? ggml_nelements(x_scale) == ne02 && ggml_is_contiguous(x_scale) : ggml_nelements(x_scale) == 1)));

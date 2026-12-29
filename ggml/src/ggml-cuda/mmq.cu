@@ -188,9 +188,9 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
         GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
-        // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
+        // Weight scales: one value per tensor, or one per expert with ids.
         for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
-            GGML_ASSERT(!scale || (src0->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+            GGML_ASSERT(!scale || (scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
                 ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
         }
         if (gate) {

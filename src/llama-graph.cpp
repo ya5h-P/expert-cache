@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-rolling-prefill.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1810,6 +1811,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    rolling_prefill  (params.rolling_prefill),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2073,9 +2075,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         cur_mm = build_f32_input(cur_mm);
     }
 
-    // the experts in the MoE cache are selected by their slots
+    // the experts in the MoE cache are selected by their slots, or read from a rolling prefill slot
+    ggml_tensor * w_roll   = (slots == nullptr && rolling_prefill && rolling_prefill->is_active()) ? rolling_prefill->get_experts(w) : nullptr;
+    ggml_tensor * w_s_roll = (w_roll && w_s) ? rolling_prefill->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s;
+    ggml_tensor * x_s_roll = (w_roll && x_s) ? rolling_prefill->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s;
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+        ggml_mul_mat_id_ext(ctx0, w_roll ? w_roll : w, cur_mm, ids, w_s_roll, x_s_roll) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
@@ -2626,9 +2631,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // select experts
+    const bool rolling_active = rolling_prefill && rolling_prefill->is_active();
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
-        if (ggml_tensor * cache_bias = moe_cache ? moe_cache->get_router_bias(il, n_tokens) : nullptr) {
+        if (ggml_tensor * cache_bias = (!rolling_active && moe_cache) ? moe_cache->get_router_bias(il, n_tokens) : nullptr) {
             selection_probs = moe_cache->is_route_bias_mul()
                 ? ggml_mul(ctx0, selection_probs, cache_bias)
                 : ggml_add(ctx0, selection_probs, cache_bias);
@@ -2710,7 +2716,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    const llama_moe_cache_lookup cache = (rolling_active || moe_cache == nullptr) ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);

@@ -322,25 +322,62 @@ static __global__ void mul_mat_vec_f(
                     gate_x2 = (const nv_bfloat162 *) gate_x;
                 }
             }
-            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-                const nv_bfloat162 tmpx = x2[col2];
-                [[maybe_unused]] nv_bfloat162 tmpx_gate;
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmpx_gate = gate_x2[col2];
-                    }
-                }
-                (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
-#pragma unroll
-                for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
-                    ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
-                    ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
-
+            const bool vec4_ok = (ncols2 & 3) == 0 && (((uintptr_t) x2) & 15) == 0 &&
+                (!has_fusion || !use_gate || (((uintptr_t) gate_x2) & 15) == 0);
+            if (vec4_ok) {
+                const uint4 * x4 = (const uint4 *) x2;
+                [[maybe_unused]] const uint4 * gate_x4 = (const uint4 *) gate_x2;
+                const int ncols4 = ncols2 >> 2;
+                for (int col4 = tid; col4 < ncols4; col4 += block_size) {
+                    const uint4 rx = x4[col4];
+                    const nv_bfloat162 * vx = reinterpret_cast<const nv_bfloat162 *>(&rx);
+                    [[maybe_unused]] uint4 rg;
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            ggml_cuda_mad(sumf_gate[j], tmpx_gate.x, tmpy.x);
-                            ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
+                            rg = gate_x4[col4];
+                        }
+                    }
+                    const nv_bfloat162 * vg = reinterpret_cast<const nv_bfloat162 *>(&rg);
+                    const int col2_base = col4 << 2;
+                    (void) 0;
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        const int y_base = j*stride_col_y2 + col2_base;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const float2 tmpy = ggml_cuda_cast<float2>(y2[y_base + k]);
+                            ggml_cuda_mad(sumf[j], vx[k].x, tmpy.x);
+                            ggml_cuda_mad(sumf[j], vx[k].y, tmpy.y);
+                            if constexpr (has_fusion) {
+                                if (use_gate) {
+                                    ggml_cuda_mad(sumf_gate[j], vg[k].x, tmpy.x);
+                                    ggml_cuda_mad(sumf_gate[j], vg[k].y, tmpy.y);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                    const nv_bfloat162 tmpx = x2[col2];
+                    [[maybe_unused]] nv_bfloat162 tmpx_gate;
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmpx_gate = gate_x2[col2];
+                        }
+                    }
+                    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                        ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                        ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+
+                        if constexpr (has_fusion) {
+                            if (use_gate) {
+                                ggml_cuda_mad(sumf_gate[j], tmpx_gate.x, tmpy.x);
+                                ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
+                            }
                         }
                     }
                 }

@@ -1883,10 +1883,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    const bool track_idxs = !alibi && n_tps > 1;
+    std::vector<uint32_t> idxs;
+    uint32_t seq_srct[LLAMA_MAX_SEQ];
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
-        std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
-        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+        std::fill_n(seq_srct, LLAMA_MAX_SEQ, UINT32_MAX);
+        std::vector<uint32_t> seq_idxs[LLAMA_MAX_SEQ];
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
@@ -1917,10 +1921,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
             bool prev = false;
 
-            auto & idxs = seq_idxs[seq_id];
+            auto & cur_idxs = track_idxs ? seq_idxs[seq_id] : idxs;
 
-            if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
+            if (track_idxs) {
+                if (seq_srct[seq_id] != UINT32_MAX) {
                     const uint32_t srct = seq_srct[seq_id];
 
                     const uint64_t idst_prev = n_kv*srct;
@@ -1929,8 +1933,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                     prev = true;
                 } else {
-                    idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                    cur_idxs.clear();
+                    cur_idxs.reserve(ubatch->n_tokens + n_swa + 32);
 
                     seq_srct[seq_id] = i;
                 }
@@ -1941,13 +1945,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 uint32_t c = jj;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
+                if (track_idxs) {
                     if (prev) {
-                        if (jj >= idxs.size()) {
+                        if (jj >= cur_idxs.size()) {
                             break;
                         }
 
-                        c = idxs[jj];
+                        c = cur_idxs[jj];
                     }
                 }
 
@@ -1965,11 +1969,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
+                if (track_idxs) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
                         if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
-                            idxs.push_back(c);
+                            cur_idxs.push_back(c);
                         }
                     }
                 }
@@ -2277,18 +2281,51 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
-void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, int64_t n_kv_ctx) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    if (dst->ne[1] == 1 && n_kv_ctx > 0 && dst->ne[0] == n_kv_ctx + (int64_t) ubatch->n_tokens && n_stream == 1) {
+        const size_t total = (size_t) dst->ne[0];
+        if (rel_pos_buf.size() < total) {
+            rel_pos_buf.resize(total);
+        }
+        const auto & cells = v_cells.at(0);
+        for (int64_t j = 0; j < n_kv_ctx; ++j) {
+            rel_pos_buf[j] = cells.is_empty(j) ? INT32_MAX : (int32_t) cells.pos_get(j);
+        }
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            rel_pos_buf[n_kv_ctx + i] = (int32_t) ubatch->pos[i];
+        }
+        ggml_backend_tensor_set(dst, rel_pos_buf.data(), 0, ggml_nbytes(dst));
+        return;
+    }
     const int64_t n_kv = dst->ne[0];
-    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
+    const size_t total = (size_t) n_kv * ubatch->n_tokens;
+    if (rel_pos_buf.size() < total) {
+        rel_pos_buf.resize(total);
+    }
+    if (rel_cell_pos.size() < (size_t) n_kv) {
+        rel_cell_pos.resize((size_t) n_kv);
+    }
+    uint32_t cached_stream = UINT32_MAX;
+    const int32_t ext = (int32_t) extent;
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+        const uint32_t stream = seq_to_stream.at(ubatch->seq_id[i][0]);
+        if (stream != cached_stream) {
+            cached_stream = stream;
+            const auto & cells = v_cells.at(stream);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                rel_cell_pos[j] = cells.is_empty(j) ? INT32_MAX : (int32_t) cells.pos_get(j);
+            }
+        }
+        const int32_t pos_i = (int32_t) ubatch->pos[i];
+        int32_t * row = rel_pos_buf.data() + (size_t) i * n_kv;
+        const int32_t * cell_pos = rel_cell_pos.data();
         for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+            const uint32_t d = (uint32_t) (pos_i - cell_pos[j]);
+            row[j] = d < extent ? (int32_t) d : ext;
         }
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+    ggml_backend_tensor_set(dst, rel_pos_buf.data(), 0, ggml_nbytes(dst));
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
@@ -3358,6 +3395,28 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+void llama_kv_cache_context::set_rolling_state(size_t u_idx, uint32_t n_kv_val, uint32_t n_kv_rows_val) {
+    GGML_ASSERT(u_idx < ubatches.size());
+    if (!rolling_saved) {
+        rolling_saved_i_cur  = i_cur;
+        rolling_saved_n_kv   = n_kv;
+        rolling_saved_n_rows = n_kv_rows;
+        rolling_saved        = true;
+    }
+    i_cur     = u_idx;
+    n_kv      = (int32_t) n_kv_val;
+    n_kv_rows = n_kv_rows_val;
+}
+
+void llama_kv_cache_context::clear_rolling_state() {
+    if (rolling_saved) {
+        i_cur         = rolling_saved_i_cur;
+        n_kv          = rolling_saved_n_kv;
+        n_kv_rows     = rolling_saved_n_rows;
+        rolling_saved = false;
+    }
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3432,7 +3491,11 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    kv->set_input_relative_pos(dst, ubatch, extent);
+    kv->set_input_relative_pos(dst, ubatch, extent, (int64_t) get_n_kv());
+}
+
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    return kv->get_n_stream();
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

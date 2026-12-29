@@ -207,6 +207,17 @@ public:
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
+    struct rolling_state {
+        uint32_t head        = 0;
+        uint32_t n_rs        = 0;
+        int32_t  rs_z        = -1;
+        bool     rs_in_place = false;
+    };
+
+    rolling_state capture_rolling_state() const;
+    void set_rolling_state(size_t u_idx, const rolling_state & st);
+    void clear_rolling_state();
+
 private:
     const llama_memory_status status;
 
@@ -222,4 +233,8 @@ private:
     //
 
     const bool is_full = false;
+
+    bool          rolling_active     = false;
+    size_t        rolling_saved_next = 0;
+    rolling_state rolling_st;
 };

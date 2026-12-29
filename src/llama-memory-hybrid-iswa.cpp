@@ -138,8 +138,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_update(llama_context * l
 }
 
 bool llama_memory_hybrid_iswa::get_can_shift() const {
-    // Shifting is trivially supported for recurrent
-    return mem_attn->get_can_shift();
+    return false;
 }
 
 void llama_memory_hybrid_iswa::clear(bool data) {
@@ -284,4 +283,28 @@ const llama_kv_cache_iswa_context * llama_memory_hybrid_iswa_context::get_attn()
 
 const llama_memory_recurrent_context * llama_memory_hybrid_iswa_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
+}
+
+void llama_memory_hybrid_iswa_context::set_rolling_state(
+        size_t u_idx,
+        uint32_t base_n_kv, uint32_t base_n_kv_rows,
+        uint32_t swa_n_kv,  uint32_t swa_n_kv_rows,
+        const llama_memory_recurrent_context::rolling_state & recr_st) {
+    if (!rolling_saved_hyb) {
+        rolling_saved_next = i_next;
+        rolling_saved_hyb  = true;
+    }
+    i_next = u_idx;
+    static_cast<llama_kv_cache_iswa_context *>(ctx_attn.get())->set_rolling_state(
+            u_idx, base_n_kv, base_n_kv_rows, swa_n_kv, swa_n_kv_rows);
+    static_cast<llama_memory_recurrent_context *>(ctx_recr.get())->set_rolling_state(u_idx, recr_st);
+}
+
+void llama_memory_hybrid_iswa_context::clear_rolling_state() {
+    if (rolling_saved_hyb) {
+        i_next            = rolling_saved_next;
+        rolling_saved_hyb = false;
+    }
+    static_cast<llama_kv_cache_iswa_context *>(ctx_attn.get())->clear_rolling_state();
+    static_cast<llama_memory_recurrent_context *>(ctx_recr.get())->clear_rolling_state();
 }

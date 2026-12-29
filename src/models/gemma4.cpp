@@ -1,5 +1,8 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-kv-cache-iswa.h"
+
+#include <cstring>
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
@@ -700,4 +703,675 @@ int64_t llm_graph_input_gemma4_prune::max_outputs_per_slice(const llama_ubatch &
         res = std::max(res, m);
     }
     return res;
+}
+
+namespace {
+
+static std::vector<uint8_t> gemma4_copy_tensor_bytes(const ggml_tensor * t) {
+    if (!t || !t->data) {
+        return {};
+    }
+    const size_t n = ggml_nbytes(t);
+    std::vector<uint8_t> out(n);
+    std::memcpy(out.data(), t->data, n);
+    return out;
+}
+
+class llm_graph_input_gemma4_raw_bytes : public llm_graph_input_i {
+public:
+    llm_graph_input_gemma4_raw_bytes(ggml_tensor * tensor, const void * data, size_t nbytes) :
+        tensor(tensor), data(data), nbytes(nbytes) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        if (tensor && tensor->buffer && data && nbytes > 0) {
+            ggml_backend_tensor_set(tensor, data, 0, nbytes);
+        }
+    }
+
+    ggml_tensor * tensor = nullptr;
+    const void *  data   = nullptr;
+    size_t        nbytes = 0;
+};
+
+class llm_graph_input_attn_kv_iswa_snapshot : public llm_graph_input_attn_kv_iswa {
+public:
+    llm_graph_input_attn_kv_iswa_snapshot(
+            const llama_hparams & hparams,
+            const llama_cparams & cparams,
+            const llama_kv_cache_iswa_context * mctx,
+            const gemma4_rolling_ubatch_snapshot & snap,
+            bool pruned_active) :
+        llm_graph_input_attn_kv_iswa(hparams, cparams, mctx),
+        snap(snap),
+        pruned_active(pruned_active) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        auto upload = [](ggml_tensor * t, const ggml_tensor * dev_t, const std::vector<uint8_t> & bytes) {
+            if (t && t != dev_t && t->buffer && !bytes.empty()) {
+                ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+            }
+        };
+        upload(self_k_idxs,            snap.dev_base_k_idxs,       snap.base_k_idxs);
+        upload(self_v_idxs,            snap.dev_base_v_idxs,       snap.base_v_idxs);
+        upload(self_k_idxs_swa,        snap.dev_swa_k_idxs,        snap.swa_k_idxs);
+        upload(self_v_idxs_swa,        snap.dev_swa_v_idxs,        snap.swa_v_idxs);
+        upload(self_attn_mask.rows,     snap.dev_base_kq_mask_rows, snap.base_kq_mask_rows);
+        upload(self_attn_mask_swa.rows, snap.dev_swa_kq_mask_rows,  snap.swa_kq_mask_rows);
+        upload(self_attn_mask.raw,
+               pruned_active ? snap.dev_prune_mask_base : snap.dev_base_kq_mask_raw,
+               pruned_active ? snap.prune_mask_base     : snap.base_kq_mask_raw);
+        upload(self_attn_mask_swa.raw,
+               pruned_active ? snap.dev_prune_mask_swa  : snap.dev_swa_kq_mask_raw,
+               pruned_active ? snap.prune_mask_swa      : snap.swa_kq_mask_raw);
+    }
+
+    const gemma4_rolling_ubatch_snapshot & snap;
+    bool pruned_active = false;
+};
+
+} // namespace
+
+void llama_model_gemma4::capture_rolling_snapshot(
+        const llm_graph_params & params,
+        gemma4_rolling_ubatch_snapshot & snap) const {
+    const auto * mctx_iswa = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+    const auto * mctx_base = mctx_iswa->get_base();
+    const auto * mctx_swa  = mctx_iswa->get_swa();
+
+    snap = {};
+    snap.ubatch         = params.ubatch;
+    snap.n_outputs      = params.n_outputs;
+    snap.base_n_kv      = mctx_base->get_n_kv();
+    snap.base_n_kv_rows = mctx_base->get_n_kv_rows();
+    snap.swa_n_kv       = mctx_swa->get_n_kv();
+    snap.swa_n_kv_rows  = mctx_swa->get_n_kv_rows();
+
+    llm_graph_result tmp_res(128);
+    llm_graph_params iswa_params = params;
+    iswa_params.res = &tmp_res;
+
+    struct snapshot_builder : public graph {
+        snapshot_builder(const llm_graph_params & p) : graph(p, no_build{}) {}
+    };
+    snapshot_builder g(iswa_params);
+
+    auto * inp_attn = g.build_attn_inp_kv_iswa();
+
+    const int n_layer = hparams.n_layer();
+    const bool needs_unmasked_nextn =
+        params.cparams.embeddings_nextn && !params.cparams.embeddings_nextn_masked;
+    bool prune_shared = !needs_unmasked_nextn &&
+                        hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
+                        !params.cparams.embeddings;
+    for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
+        prune_shared = !params.cparams.embeddings_layer_inp[il];
+    }
+    snap.prune_shared = prune_shared;
+
+    llm_graph_input_gemma4_prune * prune_ptr = nullptr;
+    if (prune_shared) {
+        ggml_tensor * full     = inp_attn->self_attn_mask.raw;
+        ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
+
+        const int64_t n_slices = full->ne[3];
+        const int64_t n_slice_tokens = full->ne[1];
+        const int64_t n_slice_outputs = llm_graph_input_gemma4_prune::max_outputs_per_slice(
+                params.ubatch, n_slices, n_slice_tokens);
+
+        snap.n_slices        = n_slices;
+        snap.n_slice_outputs = n_slice_outputs;
+        snap.n_rows_pruned   = n_slices * n_slice_outputs;
+        snap.prune_base_ne0  = full->ne[0];
+        snap.prune_swa_ne0   = full_swa->ne[0];
+
+        if (snap.n_rows_pruned > 0) {
+            auto prune_input = std::make_unique<llm_graph_input_gemma4_prune>(n_slices, n_slice_tokens, n_slice_outputs);
+            prune_input->full_mask      = full;
+            prune_input->full_mask_swa  = full_swa;
+            prune_input->out_mask       = ggml_new_tensor_4d(tmp_res.get_ctx(), full->type,     full->ne[0],     n_slice_outputs, 1, n_slices);
+            prune_input->out_mask_swa   = ggml_new_tensor_4d(tmp_res.get_ctx(), full_swa->type, full_swa->ne[0], n_slice_outputs, 1, n_slices);
+            prune_input->inp_prune_ids  = ggml_new_tensor_1d(tmp_res.get_ctx(), GGML_TYPE_I32, snap.n_rows_pruned);
+            prune_input->inp_prune_keep = ggml_new_tensor_1d(tmp_res.get_ctx(), GGML_TYPE_I32, params.n_outputs);
+            prune_ptr = static_cast<llm_graph_input_gemma4_prune *>(tmp_res.add_input(std::move(prune_input)));
+        }
+    }
+
+    llm_graph_input_pos inp_pos(hparams.n_pos_per_embd(), hparams.rope_section_order);
+    inp_pos.pos = ggml_new_tensor_1d(tmp_res.get_ctx(), GGML_TYPE_I32,
+            (int64_t) params.ubatch.n_tokens * hparams.n_pos_per_embd());
+
+    ggml_backend_buffer_ptr tmp_buf(
+            ggml_backend_alloc_ctx_tensors_from_buft(tmp_res.get_ctx(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(tmp_buf != nullptr);
+
+    inp_pos.set_input(&params.ubatch);
+    snap.pos_bytes = gemma4_copy_tensor_bytes(inp_pos.pos);
+
+    inp_attn->set_input(&params.ubatch);
+    snap.base_k_idxs       = gemma4_copy_tensor_bytes(inp_attn->self_k_idxs);
+    snap.base_v_idxs       = gemma4_copy_tensor_bytes(inp_attn->self_v_idxs);
+    snap.base_kq_mask_raw  = gemma4_copy_tensor_bytes(inp_attn->self_attn_mask.raw);
+    snap.base_kq_mask_rows = gemma4_copy_tensor_bytes(inp_attn->self_attn_mask.rows);
+    snap.swa_k_idxs        = gemma4_copy_tensor_bytes(inp_attn->self_k_idxs_swa);
+    snap.swa_v_idxs        = gemma4_copy_tensor_bytes(inp_attn->self_v_idxs_swa);
+    snap.swa_kq_mask_raw   = gemma4_copy_tensor_bytes(inp_attn->self_attn_mask_swa.raw);
+    snap.swa_kq_mask_rows  = gemma4_copy_tensor_bytes(inp_attn->self_attn_mask_swa.rows);
+    if (inp_attn->self_attn_mask.raw) {
+        snap.mask_type = inp_attn->self_attn_mask.raw->type;
+        for (int d = 0; d < 4; ++d) {
+            snap.base_mask_ne[d] = inp_attn->self_attn_mask.raw->ne[d];
+        }
+    }
+    if (inp_attn->self_attn_mask.rows) {
+        snap.base_rows_ne[0] = inp_attn->self_attn_mask.rows->ne[0];
+        snap.base_rows_ne[1] = inp_attn->self_attn_mask.rows->ne[1];
+    }
+    if (inp_attn->self_attn_mask_swa.raw) {
+        snap.mask_type = inp_attn->self_attn_mask_swa.raw->type;
+        for (int d = 0; d < 4; ++d) {
+            snap.swa_mask_ne[d] = inp_attn->self_attn_mask_swa.raw->ne[d];
+        }
+    }
+    if (inp_attn->self_attn_mask_swa.rows) {
+        snap.swa_rows_ne[0] = inp_attn->self_attn_mask_swa.rows->ne[0];
+        snap.swa_rows_ne[1] = inp_attn->self_attn_mask_swa.rows->ne[1];
+    }
+
+    if (prune_ptr) {
+        prune_ptr->set_input(&params.ubatch);
+        snap.prune_ids       = gemma4_copy_tensor_bytes(prune_ptr->inp_prune_ids);
+        snap.prune_keep      = gemma4_copy_tensor_bytes(prune_ptr->inp_prune_keep);
+        snap.prune_mask_base = gemma4_copy_tensor_bytes(prune_ptr->out_mask);
+        snap.prune_mask_swa  = gemma4_copy_tensor_bytes(prune_ptr->out_mask_swa);
+    }
+}
+
+ggml_cgraph * llama_model_gemma4::build_rolling_embed(
+        const llm_graph_params & params,
+        ggml_tensor * dev_res_slice,
+        ggml_tensor * dev_ple_slice) const {
+    struct embed_graph : public graph {
+        embed_graph(
+                const llm_graph_params & p,
+                ggml_tensor * dev_res_slice,
+                ggml_tensor * dev_ple_slice) : graph(p, no_build{}) {
+            ggml_tensor * inp_per_layer = nullptr;
+            if (model.per_layer_tok_embd) {
+                inp_per_layer = build_inp_per_layer();
+                ggml_build_forward_expand(gf, inp_per_layer);
+            }
+
+            ggml_tensor * inpL = build_inp_embd(model.tok_embd, sqrtf(n_embd));
+            cb(inpL, "inp_scaled", -1);
+
+            if (model.per_layer_tok_embd) {
+                const float tok_embd_scale = sqrtf((float) n_embd_per_layer) / sqrtf(2.0f);
+                inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
+                inp_per_layer = ggml_reshape_3d(ctx0, inp_per_layer, n_embd_per_layer, n_layer, inp_per_layer->ne[1]);
+                inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
+                GGML_ASSERT(dev_ple_slice != nullptr);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, inp_per_layer, dev_ple_slice));
+            }
+
+            if (dev_res_slice != nullptr) {
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, inpL, dev_res_slice));
+            } else {
+                ggml_build_forward_expand(gf, inpL);
+                res->t_embd = inpL;
+            }
+        }
+    } g(params, dev_res_slice, dev_ple_slice);
+
+    g.res->set_outputs(params);
+    return g.res->get_gf();
+}
+
+ggml_cgraph * llama_model_gemma4::build_rolling_layer(
+        const llm_graph_params & params,
+        int il,
+        const gemma4_rolling_ubatch_snapshot & snap,
+        const float * host_res,
+        ggml_tensor * dev_res_slice,
+        ggml_tensor * dev_ple_slice) const {
+    struct layer_graph : public graph {
+        layer_graph(
+                const llm_graph_params & p,
+                int il,
+                const gemma4_rolling_ubatch_snapshot & snap,
+                const float * host_res,
+                ggml_tensor * dev_res_slice,
+                ggml_tensor * dev_ple_slice) : graph(p, no_build{}) {
+            const auto * mctx_iswa = static_cast<const llama_kv_cache_iswa_context *>(p.mctx);
+            const auto * mctx_base = mctx_iswa->get_base();
+            const auto * mctx_swa  = mctx_iswa->get_swa();
+
+            const bool pruned_active = snap.prune_shared && il >= (int) hparams.n_layer_kv_from_start;
+            const bool do_prune_now  = snap.prune_shared && il == (int) hparams.n_layer_kv_from_start;
+            const int64_t in_rows = (pruned_active && !do_prune_now) ? snap.n_rows_pruned : n_tokens;
+            const int64_t n_rows  = pruned_active ? snap.n_rows_pruned : n_tokens;
+
+            ggml_tensor * inpL = nullptr;
+            if (dev_res_slice != nullptr) {
+                inpL = (in_rows == n_tokens)
+                    ? dev_res_slice
+                    : ggml_view_2d(ctx0, dev_res_slice, n_embd, in_rows, dev_res_slice->nb[1], 0);
+            } else {
+                inpL = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, in_rows);
+                ggml_set_input(inpL);
+                ggml_set_name(inpL, "rolling_res_in");
+                res->add_input(std::make_unique<llm_graph_input_gemma4_raw_bytes>(
+                        inpL, host_res, (size_t) n_embd * in_rows * sizeof(float)));
+            }
+
+            ggml_tensor * inp_pos = snap.dev_pos ? snap.dev_pos : build_inp_pos();
+            ggml_tensor * inp_prune_ids = nullptr;
+            if (pruned_active) {
+                if (snap.dev_prune_ids != nullptr) {
+                    inp_prune_ids = snap.dev_prune_ids;
+                } else {
+                    inp_prune_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
+                    ggml_set_input(inp_prune_ids);
+                    res->add_input(std::make_unique<llm_graph_input_gemma4_raw_bytes>(
+                            inp_prune_ids, snap.prune_ids.data(), snap.prune_ids.size()));
+                }
+
+                if (do_prune_now) {
+                    inpL = ggml_get_rows(ctx0, inpL, inp_prune_ids);
+                }
+                inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_prune_ids), n_rows);
+            }
+
+            if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il] &&
+                    cparams.embeddings_layer_inp_dev && layer_inp_dev != nullptr) {
+                int64_t col = 0;
+                for (int l = 0; l < il; ++l) {
+                    if (cparams.embeddings_layer_inp[l]) {
+                        col++;
+                    }
+                }
+                auto inp_bi = std::make_unique<llm_graph_input_batch_idxs>();
+                inp_bi->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_rows);
+                ggml_set_input(inp_bi->idxs);
+                ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1],
+                        layer_inp_dev->nb[1], col * n_embd * ggml_element_size(layer_inp_dev));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, inpL, n_embd, n_rows), inp_bi->idxs));
+                res->add_input(std::move(inp_bi));
+            }
+
+            auto attn_inp = std::make_unique<llm_graph_input_attn_kv_iswa_snapshot>(
+                    hparams, cparams, mctx_iswa, snap, pruned_active);
+            const bool is_swa = hparams.is_swa(il);
+            const auto mask_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+            if (!is_swa) {
+                if (hparams.has_kv(il)) {
+                    attn_inp->self_k_idxs = snap.dev_base_k_idxs ? snap.dev_base_k_idxs : mctx_base->build_input_k_idxs(ctx0, ubatch);
+                    attn_inp->self_v_idxs = snap.dev_base_v_idxs ? snap.dev_base_v_idxs : mctx_base->build_input_v_idxs(ctx0, ubatch);
+                }
+                attn_inp->self_attn_mask.n_kv = snap.base_n_kv;
+                if (pruned_active) {
+                    if (snap.dev_prune_mask_base != nullptr) {
+                        attn_inp->self_attn_mask.raw = snap.dev_prune_mask_base;
+                    } else {
+                        attn_inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, mask_type, snap.prune_base_ne0, snap.n_slice_outputs, 1, snap.n_slices);
+                        ggml_set_input(attn_inp->self_attn_mask.raw);
+                        ggml_set_name(attn_inp->self_attn_mask.raw, "attn_inp_kq_mask");
+                    }
+                    if (!snap.base_kq_mask_rows.empty()) {
+                        if (snap.dev_base_kq_mask_rows != nullptr) {
+                            attn_inp->self_attn_mask.rows = snap.dev_base_kq_mask_rows;
+                        } else {
+                            attn_inp->self_attn_mask.rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, snap.base_n_kv_rows, snap.n_slices);
+                            ggml_set_input(attn_inp->self_attn_mask.rows);
+                            ggml_set_name(attn_inp->self_attn_mask.rows, "attn_inp_kv_rows");
+                        }
+                    }
+                } else if (snap.base_kq_mask_rows.empty()) {
+                    if (snap.dev_base_kq_mask_raw != nullptr) {
+                        attn_inp->self_attn_mask.raw = snap.dev_base_kq_mask_raw;
+                    } else {
+                        const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+                        attn_inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, mask_type, snap.base_n_kv, n_tokens / n_stream, 1, n_stream);
+                        ggml_set_input(attn_inp->self_attn_mask.raw);
+                        ggml_set_name(attn_inp->self_attn_mask.raw, "attn_inp_kq_mask");
+                    }
+                } else {
+                    const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
+                    if (snap.dev_base_kq_mask_rows != nullptr) {
+                        attn_inp->self_attn_mask.rows = snap.dev_base_kq_mask_rows;
+                    } else {
+                        attn_inp->self_attn_mask.rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, snap.base_n_kv_rows, n_slices);
+                        ggml_set_input(attn_inp->self_attn_mask.rows);
+                        ggml_set_name(attn_inp->self_attn_mask.rows, "attn_inp_kv_rows");
+                    }
+                    if (snap.dev_base_kq_mask_raw != nullptr) {
+                        attn_inp->self_attn_mask.raw = snap.dev_base_kq_mask_raw;
+                    } else {
+                        attn_inp->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, mask_type, snap.base_n_kv_rows, n_tokens / n_slices, 1, n_slices);
+                        ggml_set_input(attn_inp->self_attn_mask.raw);
+                        ggml_set_name(attn_inp->self_attn_mask.raw, "attn_inp_kq_mask");
+                    }
+                }
+                attn_inp->self_k_rot = mctx_base->get_k_rot();
+                attn_inp->self_v_rot = mctx_base->get_v_rot();
+            } else {
+                if (hparams.has_kv(il)) {
+                    attn_inp->self_k_idxs_swa = snap.dev_swa_k_idxs ? snap.dev_swa_k_idxs : mctx_swa->build_input_k_idxs(ctx0, ubatch);
+                    attn_inp->self_v_idxs_swa = snap.dev_swa_v_idxs ? snap.dev_swa_v_idxs : mctx_swa->build_input_v_idxs(ctx0, ubatch);
+                }
+                attn_inp->self_attn_mask_swa.n_kv = snap.swa_n_kv;
+                if (pruned_active) {
+                    if (snap.dev_prune_mask_swa != nullptr) {
+                        attn_inp->self_attn_mask_swa.raw = snap.dev_prune_mask_swa;
+                    } else {
+                        attn_inp->self_attn_mask_swa.raw = ggml_new_tensor_4d(ctx0, mask_type, snap.prune_swa_ne0, snap.n_slice_outputs, 1, snap.n_slices);
+                        ggml_set_input(attn_inp->self_attn_mask_swa.raw);
+                        ggml_set_name(attn_inp->self_attn_mask_swa.raw, "attn_inp_kq_mask_swa");
+                    }
+                    if (!snap.swa_kq_mask_rows.empty()) {
+                        if (snap.dev_swa_kq_mask_rows != nullptr) {
+                            attn_inp->self_attn_mask_swa.rows = snap.dev_swa_kq_mask_rows;
+                        } else {
+                            attn_inp->self_attn_mask_swa.rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, snap.swa_n_kv_rows, snap.n_slices);
+                            ggml_set_input(attn_inp->self_attn_mask_swa.rows);
+                            ggml_set_name(attn_inp->self_attn_mask_swa.rows, "attn_inp_kv_rows_swa");
+                        }
+                    }
+                } else if (snap.swa_kq_mask_rows.empty()) {
+                    if (snap.dev_swa_kq_mask_raw != nullptr) {
+                        attn_inp->self_attn_mask_swa.raw = snap.dev_swa_kq_mask_raw;
+                    } else {
+                        const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+                        attn_inp->self_attn_mask_swa.raw = ggml_new_tensor_4d(ctx0, mask_type, snap.swa_n_kv, n_tokens / n_stream, 1, n_stream);
+                        ggml_set_input(attn_inp->self_attn_mask_swa.raw);
+                        ggml_set_name(attn_inp->self_attn_mask_swa.raw, "attn_inp_kq_mask_swa");
+                    }
+                } else {
+                    const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
+                    if (snap.dev_swa_kq_mask_rows != nullptr) {
+                        attn_inp->self_attn_mask_swa.rows = snap.dev_swa_kq_mask_rows;
+                    } else {
+                        attn_inp->self_attn_mask_swa.rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, snap.swa_n_kv_rows, n_slices);
+                        ggml_set_input(attn_inp->self_attn_mask_swa.rows);
+                        ggml_set_name(attn_inp->self_attn_mask_swa.rows, "attn_inp_kv_rows_swa");
+                    }
+                    if (snap.dev_swa_kq_mask_raw != nullptr) {
+                        attn_inp->self_attn_mask_swa.raw = snap.dev_swa_kq_mask_raw;
+                    } else {
+                        attn_inp->self_attn_mask_swa.raw = ggml_new_tensor_4d(ctx0, mask_type, snap.swa_n_kv_rows, n_tokens / n_slices, 1, n_slices);
+                        ggml_set_input(attn_inp->self_attn_mask_swa.raw);
+                        ggml_set_name(attn_inp->self_attn_mask_swa.raw, "attn_inp_kq_mask_swa");
+                    }
+                }
+                attn_inp->self_k_rot_swa = mctx_swa->get_k_rot();
+                attn_inp->self_v_rot_swa = mctx_swa->get_v_rot();
+            }
+            auto * inp_attn = static_cast<llm_graph_input_attn_kv_iswa *>(res->add_input(std::move(attn_inp)));
+
+            const int64_t n_embd_head = hparams.n_embd_head_k(il);
+            GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
+            const int64_t n_head    = hparams.n_head(il);
+            const int64_t n_head_kv = hparams.n_head_kv(il);
+
+            ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_norm", il);
+
+            ggml_tensor * qkv_fused = nullptr;
+            ggml_tensor * Qcur;
+            if (model.layers[il].wqkv) {
+                qkv_fused = build_lora_mm(model.layers[il].wqkv, cur);
+                cb(qkv_fused, "wqkv", il);
+                const int64_t q_dim = n_embd_head * n_head;
+                Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, q_dim, n_rows, qkv_fused->nb[1], 0));
+            } else {
+                Qcur = build_lora_mm(model.layers[il].wq, cur);
+            }
+            {
+                cb(Qcur, "Qcur", il);
+                Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows);
+                Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+                cb(Qcur, "Qcur_normed", il);
+                Qcur = build_rope(Qcur, inp_pos, il);
+                cb(Qcur, "Qcur_pos", il);
+            }
+
+            if (hparams.has_kv(il)) {
+                ggml_tensor * Kcur;
+                ggml_tensor * Vcur;
+                if (qkv_fused) {
+                    const int64_t q_dim = n_embd_head * n_head;
+                    const int64_t k_dim = n_embd_head * n_head_kv;
+                    const int64_t v_dim = n_embd_head * n_head_kv;
+                    const size_t  esize = ggml_element_size(qkv_fused);
+                    Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, k_dim, n_tokens, qkv_fused->nb[1], q_dim * esize));
+                    Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, v_dim, n_tokens, qkv_fused->nb[1], (q_dim + k_dim) * esize));
+                } else {
+                    Kcur = build_lora_mm(model.layers[il].wk, cur);
+                    Vcur = model.layers[il].wv
+                           ? build_lora_mm(model.layers[il].wv, cur)
+                           : Kcur;
+                }
+                cb(Kcur, "Kcur", il);
+                cb(Vcur, "Vcur", il);
+
+                Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+                Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+                Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+                cb(Kcur, "Kcur_normed", il);
+                cb(Vcur, "Vcur_normed", il);
+
+                Kcur = build_rope(Kcur, inp_pos, il);
+                cb(Kcur, "Kcur_pos", il);
+
+                cur = build_attn(inp_attn, model.layers[il].wo,
+                        nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
+                        hparams.f_attention_scale, il);
+            } else {
+                cur = build_attn(inp_attn,
+                        model.layers[il].wo, nullptr,
+                        Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+            }
+
+            cur = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_post_norm", il);
+
+            ggml_tensor * attn_out = ggml_add(ctx0, cur, inpL);
+            cb(attn_out, "attn_out", il);
+
+            const bool is_moe_layer = model.layers[il].ffn_gate_inp != nullptr;
+            if (is_moe_layer) {
+                ggml_tensor * cur_mlp = build_norm(attn_out, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
+                cb(cur_mlp, "ffn_norm_1", il);
+
+                cur_mlp = build_ffn(cur_mlp,
+                        model.layers[il].ffn_up,   nullptr,
+                        model.layers[il].ffn_gate, nullptr,
+                        model.layers[il].ffn_down, nullptr,
+                        nullptr,
+                        LLM_FFN_GELU, LLM_FFN_PAR, il);
+                cur_mlp = build_norm(cur_mlp, model.layers[il].ffn_post_norm_1, nullptr, LLM_NORM_RMS, il);
+                cb(cur_mlp, "ffn_mlp", il);
+
+                ggml_tensor * cur_moe = build_norm(attn_out, model.layers[il].ffn_pre_norm_2, nullptr, LLM_NORM_RMS, il);
+                cb(cur_moe, "ffn_norm_2", il);
+
+                ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+                tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
+                ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp);
+                logits = ggml_scale(ctx0, logits, 1.0f / sqrtf((float) n_embd));
+                cb(logits, "ffn_moe_logits", il);
+
+                cur_moe = build_moe_ffn(cur_moe,
+                        nullptr,
+                        model.layers[il].ffn_up_exps,
+                        model.layers[il].ffn_gate_exps,
+                        model.layers[il].ffn_down_exps,
+                        nullptr,
+                        n_expert, n_expert_used,
+                        LLM_FFN_GELU, true,
+                        1.0f,
+                        LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                        il, logits,
+                        model.layers[il].ffn_gate_up_exps);
+                cur_moe = build_norm(cur_moe, model.layers[il].ffn_post_norm_2, nullptr, LLM_NORM_RMS, il);
+                cb(cur_moe, "ffn_moe", il);
+
+                cur = ggml_add(ctx0, cur_mlp, cur_moe);
+                cb(cur, "ffn_moe_combined", il);
+            } else {
+                cur = build_norm(attn_out, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
+                cb(cur, "ffn_norm", il);
+
+                cur = build_ffn(cur,
+                        model.layers[il].ffn_up,   nullptr,
+                        model.layers[il].ffn_gate, nullptr,
+                        model.layers[il].ffn_down, nullptr,
+                        nullptr,
+                        LLM_FFN_GELU, LLM_FFN_PAR, il);
+                cb(cur, "ffn_out", il);
+            }
+
+            cur = build_norm(cur, model.layers[il].ffn_post_norm, nullptr, LLM_NORM_RMS, -1);
+            cb(cur, "ffn_post_norm", il);
+
+            cur = ggml_add(ctx0, cur, attn_out);
+
+            if (dev_ple_slice != nullptr) {
+                ggml_tensor * pe_in = cur;
+                cb(cur, "pe_in", il);
+
+                cur = build_lora_mm(model.layers[il].per_layer_inp_gate, cur);
+                cur = ggml_gelu(ctx0, cur);
+
+                ggml_tensor * inp_this_layer = gemma4_view_2d_slice(ctx0, dev_ple_slice, il);
+                if (pruned_active) {
+                    inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_prune_ids);
+                }
+
+                cur = ggml_mul(ctx0, cur, inp_this_layer);
+                cur = build_lora_mm(model.layers[il].per_layer_proj, cur);
+                cur = build_norm(cur, model.layers[il].per_layer_post_norm, nullptr, LLM_NORM_RMS, il);
+                cb(cur, "per_layer_embd_out", il);
+
+                cur = ggml_add(ctx0, pe_in, cur);
+            }
+
+            if (model.layers[il].out_scale) {
+                cur = ggml_mul(ctx0, cur, model.layers[il].out_scale);
+                cb(cur, "out_scaled", il);
+            }
+
+            cur = build_cvec(cur, il);
+            cb(cur, "l_out", il);
+
+            if (dev_res_slice != nullptr) {
+                ggml_tensor * dst_res = (n_rows == n_tokens)
+                    ? dev_res_slice
+                    : ggml_view_2d(ctx0, dev_res_slice, n_embd, n_rows, dev_res_slice->nb[1], 0);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, dst_res));
+            } else {
+                ggml_build_forward_expand(gf, cur);
+                res->t_embd = cur;
+            }
+        }
+    } g(params, il, snap, host_res, dev_res_slice, dev_ple_slice);
+
+    g.res->set_outputs(params);
+    return g.res->get_gf();
+}
+
+ggml_cgraph * llama_model_gemma4::build_rolling_head(
+        const llm_graph_params & params,
+        const gemma4_rolling_ubatch_snapshot & snap,
+        const float * host_res,
+        ggml_tensor * dev_res_slice) const {
+    struct head_graph : public graph {
+        head_graph(
+                const llm_graph_params & p,
+                const gemma4_rolling_ubatch_snapshot & snap,
+                const float * host_res,
+                ggml_tensor * dev_res_slice) : graph(p, no_build{}) {
+            const int64_t in_rows = snap.prune_shared ? snap.n_rows_pruned : n_tokens;
+
+            ggml_tensor * cur = nullptr;
+            if (dev_res_slice != nullptr) {
+                cur = (in_rows == n_tokens)
+                    ? dev_res_slice
+                    : ggml_view_2d(ctx0, dev_res_slice, n_embd, in_rows, dev_res_slice->nb[1], 0);
+            } else {
+                cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, in_rows);
+                ggml_set_input(cur);
+                ggml_set_name(cur, "rolling_res_in");
+                res->add_input(std::make_unique<llm_graph_input_gemma4_raw_bytes>(
+                        cur, host_res, (size_t) n_embd * in_rows * sizeof(float)));
+            }
+
+            if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer] &&
+                    cparams.embeddings_layer_inp_dev && layer_inp_dev != nullptr) {
+                int64_t col = 0;
+                for (int l = 0; l < n_layer; ++l) {
+                    if (cparams.embeddings_layer_inp[l]) {
+                        col++;
+                    }
+                }
+                auto inp_bi = std::make_unique<llm_graph_input_batch_idxs>();
+                inp_bi->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, in_rows);
+                ggml_set_input(inp_bi->idxs);
+                ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd, layer_inp_dev->ne[1],
+                        layer_inp_dev->nb[1], col * n_embd * ggml_element_size(layer_inp_dev));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, cur, n_embd, in_rows), inp_bi->idxs));
+                res->add_input(std::move(inp_bi));
+            }
+
+            if (snap.prune_shared) {
+                ggml_tensor * inp_prune_keep = snap.dev_prune_keep;
+                if (inp_prune_keep == nullptr) {
+                    inp_prune_keep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs);
+                    ggml_set_input(inp_prune_keep);
+                    res->add_input(std::make_unique<llm_graph_input_gemma4_raw_bytes>(
+                            inp_prune_keep, snap.prune_keep.data(), snap.prune_keep.size()));
+                }
+                cur = ggml_get_rows(ctx0, cur, inp_prune_keep);
+            }
+
+            cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+            if (cparams.embeddings_nextn) {
+                cb(cur, "h_nextn", -1);
+                res->t_h_nextn = cur;
+                ggml_build_forward_expand(gf, cur);
+            }
+
+            if (n_outputs > 0) {
+                if (!snap.prune_shared && n_outputs < n_tokens) {
+                    ggml_tensor * inp_out_ids = build_inp_out_ids();
+                    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+                }
+
+                cb(cur, "result_norm", -1);
+                res->t_embd = cur;
+
+                cur = build_lora_mm(model.output, cur);
+
+                if (hparams.f_final_logit_softcapping) {
+                    cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
+                    cur = ggml_tanh(ctx0, cur);
+                    cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+                }
+
+                cb(cur, "result_output", -1);
+                res->t_logits = cur;
+            }
+        }
+    } g(params, snap, host_res, dev_res_slice);
+
+    g.build_logits();
+    g.build_sampling();
+    g.build_h_nextn_dev();
+    g.res->set_outputs(params);
+    return g.res->get_gf();
 }

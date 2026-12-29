@@ -274,7 +274,7 @@ public:
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, int64_t n_kv_ctx = -1) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -375,6 +375,10 @@ private:
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
+    // reusable staging buffers for set_input_relative_pos()
+    mutable std::vector<int32_t> rel_pos_buf;
+    mutable std::vector<int32_t> rel_cell_pos;
+
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
 
@@ -460,6 +464,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_stream() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -502,6 +507,10 @@ public:
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // rolling layer-major prefill state override
+    void set_rolling_state(size_t u_idx, uint32_t n_kv_val, uint32_t n_kv_rows_val);
+    void clear_rolling_state();
+
 private:
     llama_memory_status status;
 
@@ -537,4 +546,9 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    bool     rolling_saved        = false;
+    size_t   rolling_saved_i_cur  = 0;
+    int32_t  rolling_saved_n_kv   = 0;
+    uint32_t rolling_saved_n_rows = 0;
 };

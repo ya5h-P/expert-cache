@@ -357,3 +357,25 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
 }
+
+void llama_kv_cache_iswa_context::set_rolling_state(
+        size_t u_idx,
+        uint32_t base_n_kv, uint32_t base_n_kv_rows,
+        uint32_t swa_n_kv,  uint32_t swa_n_kv_rows) {
+    if (!rolling_saved_iswa) {
+        rolling_saved_next = i_next;
+        rolling_saved_iswa = true;
+    }
+    i_next = u_idx;
+    static_cast<llama_kv_cache_context *>(ctx_base.get())->set_rolling_state(u_idx, base_n_kv, base_n_kv_rows);
+    static_cast<llama_kv_cache_context *>(ctx_swa.get())->set_rolling_state(u_idx, swa_n_kv, swa_n_kv_rows);
+}
+
+void llama_kv_cache_iswa_context::clear_rolling_state() {
+    if (rolling_saved_iswa) {
+        i_next             = rolling_saved_next;
+        rolling_saved_iswa = false;
+    }
+    static_cast<llama_kv_cache_context *>(ctx_base.get())->clear_rolling_state();
+    static_cast<llama_kv_cache_context *>(ctx_swa.get())->clear_rolling_state();
+}

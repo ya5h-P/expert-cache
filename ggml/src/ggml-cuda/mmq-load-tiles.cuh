@@ -1638,16 +1638,31 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, prec_src1);
         const int pad_off = staggered ? (i/8)%4 : 0;
 
+#ifdef FP8_AVAILABLE
+        uint32_t d4;
+        memcpy(&d4, bxi->d, sizeof(d4));
+        const uint32_t nan4 = ((d4 & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
+        d4 &= ~(nan4 | (nan4 - (nan4 >> 7)));
+        const float2 s01 = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (d4 & 0xFFFFu), __NV_E4M3)));
+        const float2 s23 = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (d4 >> 16),      __NV_E4M3)));
+        const float sc[4] = { 0.5f * s01.x, 0.5f * s01.y, 0.5f * s23.x, 0.5f * s23.y };
+#endif
+
 #pragma unroll
         for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
             const int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kvalues_mxfp4);
             const int2 q1 = get_int_from_table_16(src_qs[2 * sub + 1], kvalues_mxfp4);
 
+#ifdef FP8_AVAILABLE
+            const float d_sub = sc[sub];
+#else
+            const float d_sub = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
+#endif
             x_qs[i*sram_stride + kqs + 4 * sub + 0] = q0.x;
             x_qs[i*sram_stride + kqs + 4 * sub + 1] = q1.x;
             x_qs[i*sram_stride + kqs + 4 * sub + 2] = q0.y;
             x_qs[i*sram_stride + kqs + 4 * sub + 3] = q1.y;
-            x_df[i*sram_stride + ksc + sub + pad_off] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
+            x_df[i*sram_stride + ksc + sub + pad_off] = d_sub;
         }
     }
 }

@@ -227,7 +227,8 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero,
+        const int cpu_min_miss, const bool neg_id, const float admit_ratio) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -306,7 +307,8 @@ static __global__ void cache_assign(
 
         // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
         int n_keep = 0;
-        if (carry != nullptr) {
+        const bool allow_cpu = carry != nullptr && n >= cpu_min_miss;
+        if (allow_cpu) {
             const uint64_t acc = (uint64_t) n*(*st.n_filled == st.n_slots ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             n_keep    = (int) min(acc >> 16, (uint64_t) n);
@@ -332,6 +334,11 @@ static __global__ void cache_assign(
             uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };
             for (int i = 0; i < n_keep; ) {
                 const int32_t e = s_uniq[s_miss[i]];
+                if (neg_id) {
+                    s_slot[e] = -1;
+                    i++;
+                    continue;
+                }
                 uint64_t used = 0;
                 for (int k = 0; k < n_ids; ++k) {
                     if (s_ids[k] == e) {
@@ -377,18 +384,32 @@ static __global__ void cache_assign(
             const int32_t e = s_uniq[k];
             const int32_t v = cache_victim(st, il, s_slot, lane);
             if (lane == 0 && v >= 0) {
-                if (st.key_of[v] >= 0) {
-                    st.map[st.key_of[v]] = -1;
-                } else {
-                    (*st.n_filled)++;
+                bool v_evict = true;
+                if (carry != nullptr && n_miss >= cpu_min_miss && neg_id && st.key_of[v] >= 0 && admit_ratio > 0.0f) {
+                    const int32_t vkey = st.key_of[v];
+                    const int     vil  = vkey / st.n_expert;
+                    const int64_t vd   = st.clock[vil] - st.last_use[vkey];
+                    const float   vcrf = st.crf[vkey] * (vd < st.n_decay ? st.decay[vd] : 0.0f);
+                    const float   ecrf = st.crf[il*st.n_expert + e];
+                    if (ecrf <= vcrf * admit_ratio) {
+                        s_slot[e] = -1;
+                        v_evict = false;
+                    }
                 }
-                st.key_of[v] = il*st.n_expert + e;
-                map[e]       = v;
-                s_slot[e]    = v;
-                cache_move(st, v, cache_class_of(st, il*st.n_expert + e));
-                dst[n_ids + s_pos[k]] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 0] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 1] = v;
+                if (v_evict) {
+                    if (st.key_of[v] >= 0) {
+                        st.map[st.key_of[v]] = -1;
+                    } else {
+                        (*st.n_filled)++;
+                    }
+                    st.key_of[v] = il*st.n_expert + e;
+                    map[e]       = v;
+                    s_slot[e]    = v;
+                    cache_move(st, v, cache_class_of(st, il*st.n_expert + e));
+                    dst[n_ids + s_pos[k]] = e;
+                    st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 0] = e;
+                    st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 1] = v;
+                }
             }
             __syncwarp();
         }
@@ -398,9 +419,9 @@ static __global__ void cache_assign(
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int32_t e      = s_ids[i];
         const int32_t s      = s_slot[e];
-        const bool    host   = s >= st.n_slots;
+        const bool    host   = s < 0 || s >= st.n_slots;
         const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
-        dst[i]           = s;
+        dst[i]           = (host && neg_id) ? -1 : s;
         dst[2*n_ids + i] = copied || host ? -1 : s;
         dst[3*n_ids + i] = copied ? s : -1;
         if (carry != nullptr) {
@@ -486,11 +507,20 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
+    const int32_t flags        = carry ? dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] : 0;
+    const int     cpu_min_miss = flags & 0xFF;
+    const bool    neg_id       = (flags & (1 << 8)) != 0;
+    float         admit_ratio  = 1.0f;
+    if (carry && dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] != 0) {
+        memcpy(&admit_ratio, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 6], sizeof(admit_ratio));
+    }
+
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4],
+        cpu_min_miss, neg_id, admit_ratio);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster

@@ -515,8 +515,12 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // lm_head
-    cur = build_lora_mm(model.output, cur);
+    // lm_head (slice padded vocab rows before matmul to skip dead output compute and trailing copy)
+    ggml_tensor * output_w = model.output;
+    if (output_w && hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < output_w->ne[1]) {
+        output_w = ggml_view_2d(ctx0, output_w, output_w->ne[0], hparams.n_vocab_unpadded, output_w->nb[1], 0);
+    }
+    cur = build_lora_mm(output_w, cur);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
@@ -524,8 +528,10 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
     }
 
-    // drop the padded vocabulary
-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    if (cur->ne[0] != hparams.n_vocab_unpadded) {
+        // drop the padded vocabulary
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
