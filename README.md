@@ -16,6 +16,9 @@ Rebased onto upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`e7c
 
 ---
 
+> [!NOTE]
+> **Disclosure:** This fork (based on upstream commit `e7cf04479`) was developed and benchmarked with AI assistance across `src/`, `ggml/`, `common/`, and `tests/`.
+
 ## Highlights
 
 Measured on an **RTX 4060 Laptop GPU (8 GiB VRAM)** + **16 GiB RAM** with thermal-controlled runs (`<= 56°C` start temp):
