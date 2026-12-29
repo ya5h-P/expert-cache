@@ -47,7 +47,7 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const float res = (mag < 8u) ? (float) mag * (1.0f / 1024.0f) : normal;
     return (x == 0x7Fu) ? 0.0f : res;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
+    if (x == 0 || (x & 0x7F) == 0x7F) { // Convert NaN to 0.0f
         return 0.0f;
     }
     const int exp = (x >> 3) & 0xF;
