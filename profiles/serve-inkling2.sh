@@ -62,6 +62,9 @@ export LLAMA_MOE_CACHE_HALF_LIFE=256
 export LLAMA_MOE_CACHE_ROUTE_BIAS=0.02
 export LLAMA_MOE_CACHE_RO_PREFILL=1
 export LLAMA_MOE_CACHE_LOOP_WEIGHT=1
+if [[ -f "${MODEL_DIR}/expert-profile.txt" ]]; then
+    export LLAMA_MOE_CACHE_PROFILE="${MODEL_DIR}/expert-profile.txt"
+fi
 export LLAMA_ROLLING_PREFILL=0
 
 CMD=(
