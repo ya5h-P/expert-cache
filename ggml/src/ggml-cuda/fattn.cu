@@ -9,6 +9,10 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <algorithm>
+#include <mutex>
+#include <vector>
+
 #include <cstdlib>
 
 template <int ncols1>
@@ -166,6 +170,10 @@ static __global__ void flash_attn_combine_results(
 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks) {
+    if (params.shmem > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(flash_attn_combine_results<DV>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) params.shmem));
+    }
     ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, params, parts, meta, dst, parallel_blocks);
 }
 
@@ -787,6 +795,21 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         }
     }
 
+    if (ggml_cuda_fattn_mma_kv_q8(dst)) {
+        if (K->type == GGML_TYPE_Q4_0) {
+            if (dst->src[0]->ne[0] == 256) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<256, 256, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<512, 512, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+            }
+        } else if (dst->src[0]->ne[0] == 256) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<512, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        }
+        return;
+    }
+
     // Fallback: convert K and V to F16.
     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
@@ -1119,7 +1142,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     const long v = env ? std::strtol(env, nullptr, 10) : 0;
                     return v > 0 ? (int64_t) v : 0;
                 }();
-                const int64_t default_max_q = cc >= GGML_CUDA_CC_ADA_LOVELACE ? 8 : 1;
+                const int64_t default_max_q = cc >= GGML_CUDA_CC_ADA_LOVELACE
+                    ? (!ggml_cuda_fattn_mma_kv_q8(dst) ? 8 : 2)
+                    : 1;
                 const int64_t max_q = fa_vec_max_q > 0 ? fa_vec_max_q : default_max_q;
                 if (Q->ne[1] <= max_q && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
                     return BEST_FATTN_KERNEL_VEC;
@@ -1232,8 +1257,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            need_f16_K = !ggml_cuda_fattn_mma_kv_q8(dst);
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
@@ -1244,10 +1269,197 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             break;
     }
 
+    if (ggml_cuda_fattn_borrow_f16(dst)) {
+        const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
+            ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V, true);
+        if (f16_extra.end > 128) {
+            ggml_cuda_fattn_shared_f16_reserve(device, f16_extra.end);
+        }
+        return ggml_nbytes(dst);
+    }
+
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V, false);
 
     return f16_extra.end - (uintptr_t) dst->data;
+}
+
+struct ggml_cuda_fattn_shared_f16 {
+    void *       lent_ptr     = nullptr;
+    size_t       lent_size    = 0;
+    cudaStream_t lent_stream  = nullptr;
+    cudaEvent_t  lent_event   = nullptr;
+
+    void *       own_ptr      = nullptr;
+    size_t       own_size     = 0;
+    size_t       needed       = 0;
+
+    std::vector<cudaStream_t> borrowers;
+    cudaEvent_t               borrow_event = nullptr;
+};
+
+static std::mutex                 g_fattn_shared_mutex;
+static ggml_cuda_fattn_shared_f16 g_fattn_shared[GGML_CUDA_MAX_DEVICES];
+
+bool ggml_cuda_fattn_mma_kv_q8(const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(dst);
+    return false;
+#else
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_FA_Q8");
+        return env == nullptr ? 1 : atoi(env);
+    }();
+    if (mode == 0) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    const bool is_q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0;
+    const bool is_q4 = K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0;
+    if (!is_q8 && !is_q4) {
+        return false;
+    }
+
+    const size_t blk_sz = is_q8 ? sizeof(block_q8_0) : sizeof(block_q4_0);
+    const uintptr_t align_mask = is_q8 ? 3 : 1;
+    const size_t stride_align = is_q8 ? 4 : 2;
+    const bool k_aligned = ((uintptr_t) K->data & align_mask) == 0 &&
+        K->nb[1] % blk_sz == 0 && K->nb[2] % blk_sz == 0 && K->nb[3] % blk_sz == 0 &&
+        K->nb[1] % stride_align == 0 && K->nb[2] % stride_align == 0 && K->nb[3] % stride_align == 0;
+    const bool v_aligned = ((uintptr_t) V->data & align_mask) == 0 &&
+        V->nb[1] % blk_sz == 0 && V->nb[2] % blk_sz == 0 && V->nb[3] % blk_sz == 0 &&
+        V->nb[1] % stride_align == 0 && V->nb[2] % stride_align == 0 && V->nb[3] % stride_align == 0;
+
+    const size_t f16_scratch = (ggml_nelements(K) + ggml_nelements(V)) * sizeof(half);
+    const bool force_direct = f16_scratch > 128ull * 1024 * 1024;
+    const bool supported_d = (Q->ne[0] == 512 && V->ne[0] == 512) || (Q->ne[0] == 256 && V->ne[0] == 256);
+    return supported_d && (mode >= 2 || Q->ne[1] <= 32 || force_direct) &&
+        logit_softcap == 0.0f && ggml_get_op_params_i32(dst, 4) == 0 &&
+        k_aligned && v_aligned;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
+static bool ggml_cuda_fattn_shared_f16_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_FA_SHARED_F16");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+bool ggml_cuda_fattn_borrow_f16(const ggml_tensor * dst) {
+    return ggml_cuda_fattn_shared_f16_enabled() && ggml_get_op_params_i32(dst, 6) != 0;
+}
+
+void ggml_cuda_fattn_shared_f16_reserve(int device, size_t size) {
+    std::lock_guard<std::mutex> lock(g_fattn_shared_mutex);
+    ggml_cuda_fattn_shared_f16 & s = g_fattn_shared[device];
+    s.needed = std::max(s.needed, size);
+}
+
+static void ggml_cuda_fattn_shared_f16_wait_borrowers(ggml_cuda_fattn_shared_f16 & s, int device, cudaStream_t stream) {
+    if (s.borrowers.empty()) {
+        return;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    for (cudaStream_t b : s.borrowers) {
+        if (b != nullptr && b != stream) {
+            ggml_cuda_set_device(device);
+            if (s.borrow_event == nullptr) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&s.borrow_event, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(s.borrow_event, b));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, s.borrow_event, 0));
+        }
+    }
+    s.borrowers.clear();
+}
+
+void ggml_cuda_fattn_shared_f16_free(int device, void * ptr) {
+    if (!ggml_cuda_fattn_shared_f16_enabled() || device < 0 || device >= GGML_CUDA_MAX_DEVICES || ptr == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_fattn_shared_mutex);
+    ggml_cuda_fattn_shared_f16 & s = g_fattn_shared[device];
+    if (s.lent_ptr == ptr) {
+        s.lent_ptr    = nullptr;
+        s.lent_size   = 0;
+        s.lent_stream = nullptr;
+        s.borrowers.clear();
+    }
+}
+
+void ggml_cuda_fattn_shared_f16_sync_lender(int device, const ggml_cgraph * cgraph, cudaStream_t stream) {
+    if (!ggml_cuda_fattn_shared_f16_enabled() || device < 0 || device >= GGML_CUDA_MAX_DEVICES || cgraph == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_fattn_shared_mutex);
+    ggml_cuda_fattn_shared_f16 & s = g_fattn_shared[device];
+    if (s.lent_ptr == nullptr || s.borrowers.empty()) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_backend_buffer_t buf = cgraph->nodes[i]->buffer;
+        if (buf != nullptr && ggml_backend_buffer_get_base(buf) == s.lent_ptr) {
+            ggml_cuda_fattn_shared_f16_wait_borrowers(s, device, stream);
+            return;
+        }
+    }
+}
+
+void ggml_cuda_fattn_shared_f16_lend(int device, const ggml_tensor * dst, cudaStream_t stream) {
+    if (!ggml_cuda_fattn_shared_f16_enabled() || dst->buffer == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_fattn_shared_mutex);
+    ggml_cuda_fattn_shared_f16 & s = g_fattn_shared[device];
+    if (s.lent_ptr != nullptr && !s.borrowers.empty()) {
+        ggml_cuda_fattn_shared_f16_wait_borrowers(s, device, stream);
+    }
+    s.lent_ptr    = ggml_backend_buffer_get_base(dst->buffer);
+    s.lent_size   = ggml_backend_buffer_get_size(dst->buffer);
+    s.lent_stream = stream;
+}
+
+void * ggml_cuda_fattn_shared_f16_get(int device, size_t size, cudaStream_t stream) {
+    std::lock_guard<std::mutex> lock(g_fattn_shared_mutex);
+    ggml_cuda_fattn_shared_f16 & s = g_fattn_shared[device];
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone;
+    if (!capturing && s.lent_ptr != nullptr && s.lent_size >= size) {
+        if (s.lent_stream != nullptr && s.lent_stream != stream) {
+            ggml_cuda_set_device(device);
+            if (s.lent_event == nullptr) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&s.lent_event, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(s.lent_event, s.lent_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, s.lent_event, 0));
+        }
+        if (std::find(s.borrowers.begin(), s.borrowers.end(), stream) == s.borrowers.end()) {
+            s.borrowers.push_back(stream);
+        }
+        return s.lent_ptr;
+    }
+    if (size > s.own_size) {
+        GGML_ASSERT(!capturing && "fattn shared f16 buffer cannot be allocated during CUDA graph capture");
+        const size_t new_size = std::max(size, s.needed);
+        void * ptr = nullptr;
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&ptr, new_size));
+        GGML_LOG_INFO("%s: flash attention f16 K/V fallback buffer: %.2f MiB\n", __func__, new_size/1024.0/1024.0);
+        s.own_ptr  = ptr;
+        s.own_size = new_size;
+    }
+    return s.own_ptr;
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

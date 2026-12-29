@@ -97,8 +97,19 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+// Shared f16 K/V scratch buffer for borrowed contexts (e.g. MTP drafter).
+// GGML_CUDA_FA_SHARED_F16=0 restores per-graph allocation everywhere.
+bool   ggml_cuda_fattn_borrow_f16(const ggml_tensor * dst);
+bool   ggml_cuda_fattn_mma_kv_q8(const ggml_tensor * dst);
+void   ggml_cuda_fattn_shared_f16_reserve(int device, size_t size);
+void * ggml_cuda_fattn_shared_f16_get(int device, size_t size, cudaStream_t stream);
+void   ggml_cuda_fattn_shared_f16_lend(int device, const ggml_tensor * dst, cudaStream_t stream);
+void   ggml_cuda_fattn_shared_f16_free(int device, void * ptr);
+void   ggml_cuda_fattn_shared_f16_sync_lender(int device, const ggml_cgraph * cgraph, cudaStream_t stream);
+
+// shared: return offsets into borrowed scratch memory instead of addresses after dst
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
-        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
+        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V, const bool shared = false) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
     const ggml_tensor * K = dst->src[1];
@@ -110,7 +121,8 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
-    data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+    // shared: offsets start at 128 so that 0 still means "no copy needed"
+    data.end = shared ? 128 : (uintptr_t) dst->data + ggml_nbytes(dst);
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
@@ -527,6 +539,172 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, true, block_q8_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        constexpr int h2_per_chunk = 16 / sizeof(half2);
+        const int chunks_per_row = D2 / h2_per_chunk;
+
+        static_assert(warp_size == 32, "bad warp_size");
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        const half2 neg_bias = make_half2(-1152.0f, -1152.0f);
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps) {
+            const int i = i0 + threadIdx.y;
+            if (i0 + nwarps > I && i >= I) {
+                break;
+            }
+
+            int64_t i_KV;
+            bool    valid;
+            if constexpr (use_sparse) {
+                const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                i_KV  = index >= 0 ? index : 0;
+                valid = index >= 0;
+            } else if (!oob_check || i < i_sup) {
+                if constexpr (KV_indirection) {
+                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                } else {
+                    i_KV = k_VKQ_0 + i;
+                }
+                valid = true;
+            } else {
+                i_KV  = 0;
+                valid = false;
+            }
+            const block_q8_0 * row = KV + i_KV * stride_KV;
+
+            for (int k0 = 0; k0 < chunks_per_row; k0 += warp_size) {
+                const int k = k0 + threadIdx.x;
+                if (k0 + warp_size > chunks_per_row && k >= chunks_per_row) {
+                    break;
+                }
+
+                alignas(16) half2 vals[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+                if (valid) {
+                    const block_q8_0 * b = row + k / 4;
+                    const half2 d = __half2half2(b->d);
+                    const uint8_t * qs_ptr = (const uint8_t *) (b->qs + 8 * (k % 4));
+                    uint32_t q4_pair[2];
+                    if (((uintptr_t) qs_ptr & 2) == 0) {
+                        const uint32_t * qs32 = (const uint32_t *) qs_ptr;
+                        q4_pair[0] = qs32[0];
+                        q4_pair[1] = qs32[1];
+                    } else {
+                        const uint32_t * qs32 = (const uint32_t *) (qs_ptr - 2);
+                        const uint32_t w0 = qs32[0];
+                        const uint32_t w1 = qs32[1];
+                        const uint32_t w2 = qs32[2];
+                        q4_pair[0] = __funnelshift_r(w0, w1, 16);
+                        q4_pair[1] = __funnelshift_r(w1, w2, 16);
+                    }
+#pragma unroll
+                    for (int l = 0; l < 2; ++l) {
+                        const uint32_t q4 = q4_pair[l];
+                        const uint32_t u  = q4 ^ 0x80808080u;
+                        const uint32_t u0 = __byte_perm(u, 0x64646464u, 0x4140u);
+                        const uint32_t u1 = __byte_perm(u, 0x64646464u, 0x4342u);
+                        half2 h0, h1;
+                        memcpy(&h0, &u0, sizeof(h0));
+                        memcpy(&h1, &u1, sizeof(h1));
+                        vals[2*l + 0] = __hmul2(__hadd2(h0, neg_bias), d);
+                        vals[2*l + 1] = __hmul2(__hadd2(h1, neg_bias), d);
+                    }
+                }
+
+                half2 * dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i * stride_tile + k * h2_per_chunk, i);
+                ggml_cuda_memcpy_1<16>(dst, vals);
+            }
+        }
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, true, block_q4_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q4_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        constexpr int h2_per_chunk = 16 / sizeof(half2);
+        const int chunks_per_row = D2 / h2_per_chunk;
+
+        static_assert(warp_size == 32, "bad warp_size");
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        const half2 neg_bias = make_half2(-1032.0f, -1032.0f);
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps) {
+            const int i = i0 + threadIdx.y;
+            if (i0 + nwarps > I && i >= I) {
+                break;
+            }
+
+            int64_t i_KV;
+            bool    valid;
+            if constexpr (use_sparse) {
+                const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                i_KV  = index >= 0 ? index : 0;
+                valid = index >= 0;
+            } else if (!oob_check || i < i_sup) {
+                if constexpr (KV_indirection) {
+                    i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                } else {
+                    i_KV = k_VKQ_0 + i;
+                }
+                valid = true;
+            } else {
+                i_KV  = 0;
+                valid = false;
+            }
+            const block_q4_0 * row = KV + i_KV * stride_KV;
+
+            for (int k0 = 0; k0 < chunks_per_row; k0 += warp_size) {
+                const int k = k0 + threadIdx.x;
+                if (k0 + warp_size > chunks_per_row && k >= chunks_per_row) {
+                    break;
+                }
+
+                alignas(16) half2 vals[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+                if (valid) {
+                    const block_q4_0 * b = row + k / 4;
+                    const half2 d = __half2half2(b->d);
+                    const uint8_t * qs_ptr = b->qs + 8 * (k & 1);
+                    const bool hi = (k & 2) != 0;
+                    uint32_t q4_pair[2];
+                    if (((uintptr_t) qs_ptr & 3) == 0) {
+                        const uint32_t * qs32 = (const uint32_t *) qs_ptr;
+                        q4_pair[0] = qs32[0];
+                        q4_pair[1] = qs32[1];
+                    } else {
+                        const uint32_t * qs32 = (const uint32_t *) (qs_ptr - 2);
+                        const uint32_t w0 = qs32[0];
+                        const uint32_t w1 = qs32[1];
+                        const uint32_t w2 = qs32[2];
+                        q4_pair[0] = __funnelshift_r(w0, w1, 16);
+                        q4_pair[1] = __funnelshift_r(w1, w2, 16);
+                    }
+#pragma unroll
+                    for (int l = 0; l < 2; ++l) {
+                        const uint32_t q4 = (hi ? (q4_pair[l] >> 4) : q4_pair[l]) & 0x0F0F0F0Fu;
+                        const uint32_t u0 = __byte_perm(q4, 0x64646464u, 0x4140u);
+                        const uint32_t u1 = __byte_perm(q4, 0x64646464u, 0x4342u);
+                        half2 h0, h1;
+                        memcpy(&h0, &u0, sizeof(h0));
+                        memcpy(&h1, &u1, sizeof(h1));
+                        vals[2*l + 0] = __hmul2(__hadd2(h0, neg_bias), d);
+                        vals[2*l + 1] = __hmul2(__hadd2(h1, neg_bias), d);
+                    }
+                }
+
+                half2 * dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i * stride_tile + k * h2_per_chunk, i);
+                ggml_cuda_memcpy_1<16>(dst, vals);
+            }
+        }
+    }
+};
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -804,8 +982,18 @@ void launch_fattn(
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
 
-    const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
+    const bool f16_borrow = ggml_cuda_fattn_borrow_f16(KQV);
+    ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V, f16_borrow);
+    if (f16_borrow) {
+        if (f16_extra.end > 128) {
+            const uintptr_t base = (uintptr_t) ggml_cuda_fattn_shared_f16_get(id, f16_extra.end, main_stream);
+            f16_extra.K = f16_extra.K ? base + f16_extra.K : 0;
+            f16_extra.V = f16_extra.V ? base + f16_extra.V : 0;
+        }
+    } else {
+        ggml_cuda_fattn_shared_f16_lend(id, KQV, main_stream);
+    }
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
@@ -935,7 +1123,7 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
-        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 256 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);

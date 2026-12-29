@@ -1186,8 +1186,12 @@ struct ggml_backend_cuda_buffer_context {
     }
 };
 
+void ggml_cuda_fattn_shared_f16_free(int device, void * ptr);
+void ggml_cuda_fattn_shared_f16_sync_lender(int device, const ggml_cgraph * cgraph, cudaStream_t stream);
+
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_fattn_shared_f16_free(ctx->device, ctx->dev_ptr);
     delete ctx;
 }
 
@@ -2955,6 +2959,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_fattn_shared_f16_sync_lender(cuda_ctx->device, cgraph, cuda_ctx->stream());
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
